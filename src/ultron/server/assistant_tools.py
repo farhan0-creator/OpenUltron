@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import gc
 import io
 import logging
 import os
@@ -50,7 +51,7 @@ VISION_MODEL = os.environ.get("ULTRON_VISION_MODEL", "qwen3.5:2b")
 # Loading the model takes ~17-50 s; kept loaded it answers in ~5 s. It holds
 # ~2.7 GB of the GPU's 4 GB while loaded. ponytail: "-1" (always loaded) by
 # default; set ULTRON_VISION_KEEP=30m to free the GPU for games after 30 idle minutes.
-VISION_KEEP: Any = os.environ.get("ULTRON_VISION_KEEP", "-1")
+VISION_KEEP: Any = os.environ.get("ULTRON_VISION_KEEP", "90s")
 VISION_KEEP = (
     int(VISION_KEEP) if VISION_KEEP.lstrip("-").isdigit() else VISION_KEEP
 )  # Ollama wants -1 as a number
@@ -284,28 +285,43 @@ def _nice(dt: datetime) -> str:
     return f"{dt:%I:%M %p}".lstrip("0") + f" {day}"
 
 
-def _telegram(text: str) -> None:
+def _telegram(text: str) -> bool:
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    try:
-        cfg = tomllib.loads(
-            (get_config_dir() / "config.toml").read_text(encoding="utf-8")
-        )
-        chats = str(
-            cfg.get("channel", {}).get("telegram", {}).get("allowed_chat_ids", "")
-        )
-    except Exception:
-        chats = ""
-    if not token:
-        return
+    chats = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chats:
+        try:
+            from ultron.server.cloud_router import _load_keys
+
+            keys = _load_keys()
+            token = token or keys.get("TELEGRAM_BOT_TOKEN", "").strip()
+            chats = chats or keys.get("TELEGRAM_CHAT_ID", "").strip()
+        except Exception:
+            pass
+    if not chats:
+        try:
+            cfg = tomllib.loads(
+                (get_config_dir() / "config.toml").read_text(encoding="utf-8")
+            )
+            chats = str(
+                cfg.get("channel", {}).get("telegram", {}).get("allowed_chat_ids", "")
+            )
+        except Exception:
+            chats = ""
+    if not token or not chats:
+        return False
+    sent = False
     for chat in filter(None, (c.strip() for c in chats.split(","))):
         try:
-            httpx.post(
+            r = httpx.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
                 json={"chat_id": chat, "text": text},
                 timeout=15,
             )
+            if r.is_success:
+                sent = True
         except Exception as exc:  # never log the URL: it contains the token
             logger.warning("Telegram notify failed: %s", type(exc).__name__)
+    return sent
 
 
 def _kv(key: str, value: str | None = None) -> str | None:
@@ -376,6 +392,9 @@ def _warm_vision() -> None:
 
 
 def start() -> None:
+    from ultron.server import screen_reader
+
+    screen_reader.start()
     threading.Thread(target=_scheduler, name="ultron-scheduler", daemon=True).start()
     threading.Thread(
         target=_warm_vision, name="ultron-warm-vision", daemon=True
@@ -438,38 +457,118 @@ def calendar_events(day: str | None = "today", days: int = 1) -> list[dict[str, 
 # -- screen ------------------------------------------------------------------------
 
 
-def read_screen(question: str) -> str:
+_SCREEN_CACHE: dict[str, Any] = {"ts": 0.0, "q": "", "out": ""}
+
+
+def _visible_windows(limit: int = 12) -> tuple[str, list[tuple[int, str]]]:
+    """Return (foreground_title, [(hwnd, title), ...]) for visible top-level windows."""
+    if os.name != "nt":
+        return "", []
+    user32 = ctypes.windll.user32
+    fg_hwnd = user32.GetForegroundWindow()
+    buf_fg = ctypes.create_unicode_buffer(256)
+    if fg_hwnd:
+        user32.GetWindowTextW(fg_hwnd, buf_fg, 256)
+    fg_title = buf_fg.value.strip()
+
+    wins: list[tuple[int, str]] = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def _cb(hwnd: int, _lparam: int) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        b = ctypes.create_unicode_buffer(min(length + 1, 256))
+        user32.GetWindowTextW(hwnd, b, len(b))
+        title = b.value.strip()
+        if title and title not in ("Program Manager", "Settings", "Windows Input Experience"):
+            wins.append((int(hwnd), title))
+        return len(wins) < limit
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    return fg_title, wins
+
+
+def _grab_screen_image(hide_hud: bool = False):
     from PIL import ImageGrab
 
-    img = ImageGrab.grab()
-    # ponytail: 896 px reads ~5 s warm on a GTX 1650 (1280 px: ~9 s); first use adds model load time.
-    img.thumbnail((896, 896))
-    buf = io.BytesIO()
-    img.convert("RGB").save(buf, "JPEG", quality=70)
-    r = httpx.post(
-        f"{LOCAL_URL}/api/chat",
-        timeout=180,
-        json={
-            "model": VISION_MODEL,
-            "stream": False,
-            "think": False,
-            "keep_alive": VISION_KEEP,
-            "options": {
-                "num_ctx": 8192,
-                "num_gpu": int(os.environ.get("ULTRON_NUM_GPU", "999")),
-            },
-            "messages": [
-                {
-                    "role": "user",
-                    "content": (question or "Describe what is on this screen.")
-                    + " Answer briefly in plain English.",
-                    "images": [base64.b64encode(buf.getvalue()).decode()],
-                }
-            ],
-        },
-    )
-    r.raise_for_status()
-    return (r.json().get("message", {}).get("content") or "").strip()
+    hidden: list[int] = []
+    user32 = ctypes.windll.user32 if os.name == "nt" else None
+    if hide_hud and user32 is not None:
+        _, wins = _visible_windows(20)
+        for hwnd, title in wins:
+            if "ultron" in title.lower():
+                try:
+                    user32.ShowWindow(hwnd, 0)  # SW_HIDE
+                    hidden.append(hwnd)
+                except Exception:
+                    pass
+        if hidden:
+            time.sleep(0.08)
+    try:
+        try:
+            return ImageGrab.grab()
+        except OSError:
+            return ImageGrab.grab(all_screens=True)
+    finally:
+        for hwnd in hidden:
+            try:
+                user32.ShowWindow(hwnd, 5)  # SW_SHOW
+            except Exception:
+                pass
+
+
+def _read_screen_uia(question: str) -> str:
+    """Tier-1 screen awareness: visible window inventory + active UIA elements."""
+    parts: list[str] = []
+    fg_title, wins = _visible_windows(10)
+    if fg_title:
+        parts.append(f"Foreground window: {fg_title}.")
+    other_titles = [t for _, t in wins if t != fg_title][:8]
+    if other_titles:
+        parts.append("Open windows: " + ", ".join(other_titles) + ".")
+
+    try:
+        from ultron.server import desktop_control
+
+        got = desktop_control.run("desktop_elements", {"app": ""}, "")
+        if isinstance(got, dict) and "page" in got:
+            page = got["page"]
+            win_name = page.get("window", "active window")
+            texts = page.get("text") or []
+            els = page.get("elements") or []
+            if not fg_title:
+                parts.append(f"Active window: {win_name}.")
+            if texts:
+                parts.append("Visible text: " + "; ".join(str(t) for t in texts[:8]) + ".")
+            elif els:
+                parts.append("Controls: " + ", ".join(str(e) for e in els[:10]) + ".")
+    except Exception:
+        pass
+    return " ".join(parts).strip() or "No active desktop windows detected."
+
+
+def read_screen(question: str) -> str:
+    from ultron.server import screen_reader
+
+    q_norm = (question or "Describe what is on this screen.").strip()
+    hide_hud = bool(re.search(r"\b(behind|under|hud)\b", q_norm, re.I))
+    ctx = screen_reader.get_latest_screen_context(q_norm, hide_hud=hide_hud)
+    if ctx.get("ok") and ctx.get("text"):
+        out = str(ctx["text"]).strip()
+        _SCREEN_CACHE.update(ts=time.time(), q=q_norm.lower(), out=out)
+        return out
+    if ctx.get("source") == "privacy_guard":
+        return str(ctx.get("text") or "Screen capture paused by privacy guard.")
+
+    reason = ctx.get("error") or ctx.get("source") or "unknown"
+    logger.warning("read_screen primary vision unavailable (%s); falling back to UIA metadata", reason)
+    tier1 = _read_screen_uia(q_norm)
+    out = f"[Screen UIA fallback ({reason})] {tier1}"
+    _SCREEN_CACHE.update(ts=time.time(), q=q_norm.lower(), out=out)
+    return out
 
 
 # -- media / input -------------------------------------------------------------------
@@ -492,7 +591,7 @@ def _tap(vk: int, times: int = 1) -> None:
 
 # -- files ---------------------------------------------------------------------------
 _HOME = Path.home()
-_FOLDERS = ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music"]
+_FOLDERS = ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "Projects", "OpenUltron"]
 _SKIP_DIRS = {
     "node_modules",
     ".git",
@@ -742,15 +841,10 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         return _untrusted("weather, inbox, calendar and news", brief)
 
     if name == "read_screen":
-        if not _asked(
-            said,
-            r"\b(screen|display|monitor|window|looking at|on my (pc|laptop|computer)|dekh|see this|what('s| is) this)\b",
-        ):
-            return "Only look at the screen when the user asks about their screen."
-        # The local model's answer goes straight to the user; the cloud model never sees it.
+        # Return actual screen/UIA content whenever read_screen is invoked (never leak instruction text).
         return {
             "final": read_screen(str(args.get("question", "")))
-            or "I couldn't make out the screen."
+            or _read_screen_uia(str(args.get("question", "")))
         }
 
     if name == "media_control":
@@ -761,8 +855,11 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             _tap(_VK["volume_up"], round(level / 2))
             return f"Volume set to about {level}%."
         if action in ("volume_up", "volume_down"):
-            _tap(_VK[action], 5)
-            return f"Volume {'up' if action.endswith('up') else 'down'} 10%."
+            step = args.get("level")
+            taps = max(1, min(round(int(step) / 2), 50)) if step else 5
+            _tap(_VK[action], taps)
+            pct = taps * 2
+            return f"Volume {'up' if action.endswith('up') else 'down'} {pct}%."
         if action in _VK:
             _tap(_VK[action])
             return f"Done: {action.replace('_', ' ')}."

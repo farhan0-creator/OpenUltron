@@ -125,12 +125,23 @@ def db() -> sqlite3.Connection:
 
 
 def log_action(channel: str, tool: str, args: Any, result: str) -> None:
+    clean_res = re.sub(
+        r"^UNTRUSTED DATA from [^\n]+:\s*", "", str(result or ""), count=1
+    ).strip()
+    if clean_res.startswith("{") and ("\"window\"" in clean_res or "\"elements\"" in clean_res):
+        try:
+            obj = json.loads(clean_res)
+            win = obj.get("window") or "desktop"
+            els = len(obj.get("elements") or [])
+            clean_res = f"Inspected {win} ({els} elements)"
+        except Exception:
+            clean_res = "Inspected desktop elements"
     row = (
         time.time(),
         channel,
         tool,
         redact(json.dumps(args, ensure_ascii=False))[:500],
-        redact(str(result))[:500],
+        redact(clean_res)[:500],
     )
     with _lock, db() as con:
         con.execute("INSERT INTO actions VALUES (?,?,?,?,?)", row)

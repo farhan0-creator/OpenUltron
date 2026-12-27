@@ -76,50 +76,20 @@ DOWN_FOR = (
 def look(
     image: str, question: str, prompt: str = "", local: bool = True, prefer: str = ""
 ) -> str:
-    """What the camera shows, answering the question. Cloud first, then local.
-    *prompt* replaces the webcam prompt (desktop pointing); *local* = False skips
-    the small local model, which can't point; *prefer* tries that model first."""
-    from ultron.server.cloud_router import _load_keys
+    """What the camera shows, answering the question. Fused 3-provider router first, then local."""
+    from ultron.server import ultron_router
 
     b64 = jpeg_b64(image)
+    img_bytes = base64.b64decode(b64)
     text = prompt or PROMPT.format(q=question.strip()[:400] or "What do you see?")
-    keys = _load_keys()
-    for base, key_name, model in sorted(CLOUD, key=lambda c: prefer not in c[2]):
-        key = keys.get(key_name) or os.environ.get(key_name)
-        if not key or time.time() - _DOWN.get(model, 0) < DOWN_FOR:
-            continue
-        try:
-            r = httpx.post(
-                f"{base}/chat/completions",
-                headers={"Authorization": f"Bearer {key}"},
-                json={
-                    "model": model,
-                    "max_tokens": 400,
-                    "reasoning_effort": "none",  # 1-2 s instead of 8 s of thinking
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": text},
-                                {
-                                    "type": "image_url",
-                                    "image_url": {
-                                        "url": f"data:image/jpeg;base64,{b64}"
-                                    },
-                                },
-                            ],
-                        }
-                    ],
-                },
-                timeout=15,  # a slow provider hands over to the next quickly
-            )
-            r.raise_for_status()
-            out = (r.json()["choices"][0]["message"].get("content") or "").strip()
-            if out:
-                return out
-        except Exception as exc:  # next provider; never log the key or the image
-            _DOWN[model] = time.time()
-            logger.warning("Vision %s failed: %s", model, type(exc).__name__)
+    try:
+        res = ultron_router.vision_sync(text, img_bytes, temperature=0.2, max_tokens=400)
+        out = (res.get("text") or "").strip()
+        if out:
+            return out
+    except Exception as exc:
+        logger.warning("Fused vision look failed (%s)", type(exc).__name__)
+
     if not local:
         return ""
     from ultron.server.assistant_tools import LOCAL_URL, VISION_KEEP, VISION_MODEL

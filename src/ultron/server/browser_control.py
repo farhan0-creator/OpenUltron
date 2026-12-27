@@ -28,19 +28,22 @@ PROFILE_DIR = get_config_dir() / "ultron-edge-profile"
 
 
 def _browser_binary() -> dict[str, str]:
-    """Edge if installed, else Brave (same engine). Ultron keeps its own profile."""
+    """Use Chrome, Brave, or Edge—whichever is installed (independent of Edge)."""
     roots = [
         root
         for key in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")
         if (root := os.environ.get(key))
     ]
-    if any(Path(r, "Microsoft/Edge/Application/msedge.exe").exists() for r in roots):
-        return {"channel": "msedge"}
+    for root in roots:
+        if Path(root, "Google/Chrome/Application/chrome.exe").exists():
+            return {"channel": "chrome"}
     for root in roots:
         exe = Path(root, "BraveSoftware/Brave-Browser/Application/brave.exe")
         if exe.exists():
             return {"executable_path": str(exe)}
-    return {"channel": "msedge"}
+    if any(Path(r, "Microsoft/Edge/Application/msedge.exe").exists() for r in roots):
+        return {"channel": "msedge"}
+    return {}
 
 
 TOOLS = [

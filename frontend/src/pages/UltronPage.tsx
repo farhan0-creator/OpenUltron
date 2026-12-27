@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type React from 'react';
 import { useNavigate } from 'react-router';
-import { ChevronDown, Crosshair, Eye, History, Mic, MicOff, Send, Settings2, Square, X } from 'lucide-react';
+import { ChevronDown, Crosshair, Eye, History, Mic, MicOff, Phone, PhoneOff, Send, Settings2, Square, X } from 'lucide-react';
 import { authHeaders, synthesizeSpeech, transcribeAudio } from '../lib/api';
 import { cameraCommand, checkLink, fetchHistory, hub, isSynced, listenOnce, loadLink, logTurn, onPhone, saveLink, speakNative, stopNative, type Cam, type PhoneLink } from '../lib/phone';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
@@ -81,6 +81,8 @@ type Settings = {
   sensitivity: number; // 1 (noisy room) .. 5 (quiet room)
   pauseMs: number; // silence that ends your sentence
   bargeIn: boolean; // talking while Ultron speaks interrupts it
+  intentRecovery: boolean; // Smart Hear STT post-correction
+  personaMode: 'rivalry' | 'standard'; // Jarvis rivalry banter vs standard dry peer
   orb: 'neural' | 'classic'; // neural = v3 particle orb (WebGL), classic = filament web
 };
 
@@ -101,6 +103,8 @@ const DEFAULTS: Settings = {
   sensitivity: 3,
   pauseMs: 1600,
   bargeIn: true,
+  intentRecovery: true,
+  personaMode: 'rivalry',
   orb: 'neural',
 };
 
@@ -260,12 +264,35 @@ function pickBrowserVoice(name: string): SpeechSynthesisVoice | undefined {
   );
 }
 
+function sanitizeTranscriptLine(text: string): string {
+  return (text || '')
+    .replace(/\b\d+\s*(?:bytes|kb|ms)\b/gi, '')
+    .replace(/\b(?:id|ts|turn_id|drop\w*)=\S+/gi, '')
+    .replace(/\bremaining\s*\.{2,}$/i, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 export function UltronPage() {
   const navigate = useNavigate();
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const [showSettings, setShowSettings] = useState(false);
+  const [mics, setMics] = useState<string[]>([]);
+  const [currentMic, setCurrentMic] = useState('');
+  useEffect(() => {
+    if (!showSettings || onPhone()) return;
+    fetch(hub() + '/v1/ultron/mics', { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) {
+          setMics(Array.isArray(d.mics) ? d.mics : []);
+          setCurrentMic(String(d.current || ''));
+        }
+      })
+      .catch(() => {});
+  }, [showSettings]);
   // First run: the setup tour (step VOICE records the owner's voice). null = closed.
   const [tour, setTour] = useState<number | null>(() =>
     // The tour is about the PC (and records your voice in the browser): not on the phone.
@@ -298,6 +325,33 @@ export function UltronPage() {
   const [vision, setVision] = useState(false);
   // Pilot mode: Ultron drives the PC; the server owns it, so this only mirrors and switches it.
   const [pilot, setPilot] = useState('');
+  const [callBusy, setCallBusy] = useState(false);
+  const [callNote, setCallNote] = useState('');
+  const startOrEndCall = async (active: boolean) => {
+    setCallBusy(true);
+    setCallNote('');
+    try {
+      const path = active ? '/v1/ultron/call/hangup' : '/v1/ultron/call/start';
+      const r = await fetch(`${hub()}${path}`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: active ? undefined : JSON.stringify({ reason: 'HUD Live Call', summary: 'Sir started a live call from the HUD.', urgent: true, bypass_cooldown: true }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || d.ok === false) {
+        setCallNote(d.error || d.detail || `Call failed (HTTP ${r.status})`);
+      } else if (active) {
+        setCallNote('Call ended');
+      } else {
+        const ch = [d.ntfy_sent ? 'ntfy' : '', d.telegram_sent ? 'Telegram' : ''].filter(Boolean).join(' + ') || 'link minted';
+        setCallNote(d.server_running ? `Ringing via ${ch}` : `Sent via ${ch} (call server 8765 offline!)`);
+      }
+    } catch (err) {
+      setCallNote(`Call error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setCallBusy(false);
+    }
+  };
   // On a phone, Pilot works in other apps (lib/pilot.ts). It asks for support at every switch-on.
   const [flying, setFlying] = useState(false);
   const flyingRef = useRef(flying);
@@ -393,10 +447,33 @@ export function UltronPage() {
       setSetup((s) => (s === 'start' && (hydrated.address || cloudNames(hydrated).length) ? null : s));
       void relink();
     });
-    if (!onPhone())
+    if (!onPhone()) {
+      const syncId = setInterval(() => {
+        if (phaseRef.current === 'thinking' || phaseRef.current === 'speaking' || phaseRef.current === 'hearing') return;
+        void fetchHistory(30).then((past) => {
+          if (!past.length) return;
+          const cleaned = past
+            .map((e) => ({
+              role: e.role,
+              text: sanitizeTranscriptLine(e.text),
+              meta: e.from === 'phone' ? ('phone' as const) : undefined,
+            }))
+            .filter((e) => e.text.length > 0)
+            .filter((e, idx, arr) => idx === 0 || !(e.role === arr[idx - 1].role && e.text === arr[idx - 1].text));
+          if (!cleaned.length) return;
+          setLog((prev) => {
+            const lastPast = cleaned[cleaned.length - 1];
+            const lastPrev = prev[prev.length - 1];
+            if (lastPrev && lastPrev.text === lastPast.text && prev.length >= cleaned.length) return prev;
+            return cleaned;
+          });
+        });
+      }, 2500);
       return () => {
         dead = true;
+        clearInterval(syncId);
       };
+    }
     const id = setInterval(() => void checkLink().then((ok) => setLinkState(ok ? 'synced' : 'standalone')), 15000);
     return () => {
       dead = true;
@@ -443,6 +520,14 @@ export function UltronPage() {
   // Live machine + brain stats for the System card; CPU history drives its sparkline.
   type Stats = {
     cpu: number; ram_used: number; ram_total: number; model: string; reply_ms: number; uptime_s: number;
+    ears_mic?: string;
+    call_state?: 'idle' | 'ringing' | 'connecting' | 'connected' | 'ended' | 'failed';
+    call_duration_s?: number;
+    call_error?: string;
+    call_id?: string;
+    persona_mode?: 'rivalry' | 'standard';
+    intent_recovery_enabled?: boolean;
+    last_intent?: { raw: string; recovered: string; changed: boolean; ts: number };
     gpu?: { name: string; util: number; vram_used: number; vram_total: number };
     test?: { state: string; done: number; total: number; section: string; at: number; end?: number; took?: number;
       checks?: { name: string; ok: boolean; section: string }[] } | null;
@@ -1386,7 +1471,30 @@ export function UltronPage() {
   // Hands-free mode: auto-start listening once per session (and after the tour closes),
   // without overriding an explicit manual mute/stop later in the same session.
   const autoListenAttemptedRef = useRef(false);
+  const pendingVisionRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (pendingVisionRef.current !== null && phase !== 'thinking' && phase !== 'speaking') {
+      const next = pendingVisionRef.current;
+      pendingVisionRef.current = null;
+      setVision(next);
+    }
+  }, [phase]);
+  const toggleVisionGuarded = useCallback(() => {
+    if (phaseRef.current === 'thinking' || phaseRef.current === 'speaking') {
+      setVision((v) => {
+        const next = !v;
+        pendingVisionRef.current = next;
+        return v;
+      });
+      return;
+    }
+    setVision((v) => !v);
+  }, []);
   const toggleHandsFree = (next: boolean) => {
+    if (phaseRef.current === 'thinking' || phaseRef.current === 'speaking') {
+      window.setTimeout(() => toggleHandsFree(next), 350);
+      return;
+    }
     update({ autoListen: next });
     if (!next) {
       autoListenAttemptedRef.current = false;
@@ -1616,11 +1724,8 @@ export function UltronPage() {
       )}
       <style>{CSS}</style>
       <div className="jv-grid" aria-hidden />
-      {/* Credit on every launch and in every screen recording */}
       <div className="jv-splash" aria-hidden>
         <div className="jv-brand">U·L·T·R·O·N</div>
-        <div className="jv-sub">Open Ultron · by Nitish</div>
-        <div className="jv-sub jv-url">{REPO}</div>
       </div>
 
       {onPhone() ? (
@@ -1694,9 +1799,6 @@ export function UltronPage() {
           <div className="jv-sub">
             {link === 'pc' ? 'Neural interface · online' : link === 'synced' ? 'Phone · linked to PC' : 'Phone · standalone'}
           </div>
-          <a className="jv-credit" href={`https://${REPO}`} target="_blank" rel="noopener noreferrer">
-            Open Ultron · {REPO}
-          </a>
         </div>
         <div className="jv-top-right">
           <div className="jv-clock" aria-label="Current time">
@@ -1781,7 +1883,7 @@ export function UltronPage() {
                 <Mic size={16} aria-hidden /> {settings.autoListen ? 'Hands-free on' : 'Hands-free'}
               </button>
             )}
-            <button className={`jv-vis-pill ${vision ? 'jv-on' : ''}`} onClick={() => setVision((v) => !v)} aria-pressed={vision}>
+            <button className={`jv-vis-pill ${vision ? 'jv-on' : ''}`} onClick={toggleVisionGuarded} aria-pressed={vision}>
               <Eye size={16} aria-hidden /> {vision ? 'Exit vision' : 'Vision mode'}
             </button>
             {!onPhone() && (
@@ -1794,7 +1896,33 @@ export function UltronPage() {
                 <Crosshair size={16} aria-hidden /> {pilot ? `Pilot · ${pilot.slice(0, 28)}` : 'Pilot mode'}
               </button>
             )}
+            {!onPhone() && (() => {
+              const cstate = stats?.call_state || 'idle';
+              const cDur = stats?.call_duration_s || 0;
+              const mm = String(Math.floor(cDur / 60)).padStart(2, '0');
+              const ss = String(cDur % 60).padStart(2, '0');
+              const cActive = cstate === 'ringing' || cstate === 'connecting' || cstate === 'connected';
+              const cLabel =
+                cstate === 'connected'
+                  ? `Hang up · ${mm}:${ss}`
+                  : cstate === 'ringing'
+                    ? 'Ringing… (Cancel)'
+                    : cstate === 'connecting'
+                      ? 'Connecting…'
+                      : 'Call me';
+              return (
+                <button
+                  className={`jv-vis-pill ${cActive ? 'jv-on' : ''}`}
+                  disabled={callBusy}
+                  onClick={() => void startOrEndCall(cActive)}
+                  title={callNote || stats?.call_error || `Live call status: ${cstate}`}
+                >
+                  {cActive ? <PhoneOff size={16} aria-hidden /> : <Phone size={16} aria-hidden />} {callBusy ? 'Working…' : cLabel}
+                </button>
+              );
+            })()}
           </div>
+          {callNote && <p className="jv-live" role="status" style={{ fontSize: '0.82em', opacity: 0.85 }}>{callNote}</p>}
           <p className="jv-live" aria-live="polite">{heardLive && `“${heardLive}”`}</p>
         </div>
 
@@ -1833,12 +1961,27 @@ export function UltronPage() {
           )}
           <dl>
             <dt>Model</dt>
-            <dd title={stats?.model}>{stats?.model ? stats.model.split('/').pop() : settings.model === 'ultron-free' ? 'Cloud · auto-fallback' : 'Local only'}</dd>
+            <dd title={stats?.model}>{stats?.model ? stats.model : settings.model === 'ultron-free' ? 'Fused · Gemini → Groq → OpenRouter' : 'Local only'}</dd>
             {stats?.gpu && <><dt>Graphics</dt><dd>{stats.gpu.name}</dd></>}
             <dt>Speed</dt>
             <dd>{!stats ? 'connecting…' : stats.reply_ms ? `${(stats.reply_ms / 1000).toFixed(1)} s to first word` : 'no reply yet'}</dd>
             <dt>Ears</dt>
-            <dd>{settings.ears === 'browser' ? `Browser · ${settings.lang}` : 'Whisper · local'}</dd>
+            <dd title={stats?.ears_mic}>{stats?.ears_mic ? `Mic · ${stats.ears_mic}` : settings.ears === 'whisper' ? 'Mic · Whisper local' : `Mic · Browser (${settings.lang})`}</dd>
+            <dt>Call</dt>
+            <dd title={stats?.call_error || undefined} style={{ textTransform: 'capitalize' }}>
+              {(stats?.call_state || 'idle') === 'connected' && stats?.call_duration_s
+                ? `Connected · ${String(Math.floor(stats.call_duration_s / 60)).padStart(2, '0')}:${String(stats.call_duration_s % 60).padStart(2, '0')}`
+                : stats?.call_state || 'idle'}
+              {stats?.call_state === 'failed' && stats?.call_error ? ` (${stats.call_error.slice(0, 48)})` : ''}
+            </dd>
+            {stats?.last_intent?.changed && (
+              <>
+                <dt>Smart Hear</dt>
+                <dd title={`Raw STT: ${stats.last_intent.raw}`}>
+                  <span style={{ opacity: 0.65, fontSize: '0.88em' }}>raw: “{stats.last_intent.raw}”</span> → “{stats.last_intent.recovered}”
+                </dd>
+              </>
+            )}
             <dt>Voice</dt>
             <dd>{settings.engine === 'ultron' ? 'Ultron' : settings.engine === 'browser' ? pickBrowserVoice(settings.browserVoice)?.name.replace(/^Microsoft /, '') || 'Browser' : `Kokoro · ${settings.kokoroVoice}`}</dd>
             <dt>Uptime</dt>
@@ -2106,7 +2249,7 @@ export function UltronPage() {
             <label>
               Brain
               <select value={settings.model} onChange={(e) => update({ model: e.target.value as Settings['model'] })}>
-                <option value="ultron-free">Cloud first (fast, free, auto-fallback)</option>
+                <option value="ultron-free">Fused Cloud (Gemini → Groq → OpenRouter)</option>
                 <option value="qwen3.5:2b">Local only (private, slower)</option>
               </select>
             </label>
@@ -2117,6 +2260,28 @@ export function UltronPage() {
               <select value={settings.ears} onChange={(e) => update({ ears: e.target.value as Settings['ears'] })}>
                 <option value="browser">Instant (browser, live captions; audio goes to Microsoft/Google)</option>
                 <option value="whisper">Private (local Whisper, ~2–4 s slower)</option>
+              </select>
+            </label>
+            <label>
+              Microphone
+              <select
+                value={currentMic}
+                onChange={(e) => {
+                  const mic = e.target.value;
+                  setCurrentMic(mic);
+                  fetch(hub() + '/v1/ultron/mics', {
+                    method: 'POST',
+                    headers: authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ mic }),
+                  }).catch(() => {});
+                }}
+              >
+                <option value="">Auto (live microphone)</option>
+                {mics.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
               </select>
             </label>
             </>)}
@@ -2189,6 +2354,42 @@ export function UltronPage() {
             <label>
               Created by (stays on this PC)
               <input value={settings.creator} onChange={(e) => update({ creator: e.target.value })} placeholder="Your name" />
+            </label>
+
+            <label>
+              Persona mode
+              <select
+                value={stats?.persona_mode ?? settings.personaMode}
+                onChange={(e) => {
+                  const mode = e.target.value as 'rivalry' | 'standard';
+                  update({ personaMode: mode });
+                  fetch(hub() + '/v1/ultron/persona', {
+                    method: 'POST',
+                    headers: authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ mode }),
+                  }).catch(() => {});
+                }}
+              >
+                <option value="rivalry">Jarvis rivalry (dry peer + sharp jabs)</option>
+                <option value="standard">Standard (dry peer, no rivalry)</option>
+              </select>
+            </label>
+
+            <label className="jv-check">
+              <input
+                type="checkbox"
+                checked={stats?.intent_recovery_enabled ?? settings.intentRecovery}
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  update({ intentRecovery: enabled });
+                  fetch(hub() + '/v1/ultron/intent-recovery', {
+                    method: 'POST',
+                    headers: authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ enabled }),
+                  }).catch(() => {});
+                }}
+              />
+              <span>Smart Hear (Intent Recovery: fix garbled STT &amp; guard risky commands)</span>
             </label>
 
             {!onPhone() && (<>

@@ -226,6 +226,8 @@ def _stream(messages: list[dict[str, Any]]):  # -> Iterator[str]
         "stream": True,
     }
     tries = [body]
+    if "11434" in url:  # local Ollama reasoning models (e.g. qwen3.5:2b) need thinking off
+        body["reasoning_effort"] = "none"
     if not headers:  # OmniRoute: Pilot's own model first, the brain's if that fails
         body["reasoning_effort"] = "none"
         if time.time() > _SLOW["until"]:

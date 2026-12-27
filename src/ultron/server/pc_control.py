@@ -139,6 +139,145 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "spotify_control",
+            "description": "Control Spotify on the user's PC: open, play (optional song/artist query), pause, resume, next, previous, like, shuffle, or repeat.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "open",
+                            "play",
+                            "pause",
+                            "resume",
+                            "next",
+                            "previous",
+                            "like",
+                            "shuffle",
+                            "repeat",
+                        ],
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Song, artist, or playlist name when action is 'play'.",
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pc_command",
+            "description": "Run any Windows PowerShell command on the user's PC (create/delete files, install/uninstall apps, manage tasks/services) ONLY after the user confirms.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "PowerShell command to execute.",
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Short plain-English description of what the command will do.",
+                    },
+                },
+                "required": ["command", "summary"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "call_phone",
+            "description": "Place a phone call via Windows Phone Link (requires iPhone/Android paired with Phone Link). Asks confirmation first.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Phone number to dial, or contact name to look up in Phone Link.",
+                    }
+                },
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "resource_guard",
+            "description": "Inspect live RAM, Ollama VRAM/RAM usage, and top memory-hogging processes, or optimize for gaming by unloading local AI models.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "optimize": {
+                        "type": "boolean",
+                        "description": "True to unload local Ollama models from RAM/VRAM for gaming.",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_processes_windows",
+            "description": "List the active foreground app, open visible windows, and top RAM-consuming processes (MB).",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "clipboard_tool",
+            "description": "Manage Windows clipboard: action='read', 'write' (with text), 'undo' (restore previous), or 'clear'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["read", "write", "undo", "clear"]},
+                    "text": {"type": "string"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "system_health",
+            "description": "Full diagnostics (system_monitor): CPU %, RAM used/free, top 5 RAM processes (MB), Ollama loaded models, uptime, and internet ping check.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "system_monitor",
+            "description": "Live system monitor: CPU %, RAM used/free (GB), top 5 RAM processes (MB), and Ollama model status.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "focus_assist",
+            "description": "Toggle Windows Do-Not-Disturb / Focus Assist notifications (on=true/false) and optionally free RAM for gaming.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "on": {"type": "boolean"},
+                    "gaming_prep": {"type": "boolean"},
+                },
+                "required": ["on"],
+            },
+        },
+    },
 ]
 NAMES = {t["function"]["name"] for t in TOOLS}
 
@@ -194,6 +333,9 @@ _ALIASES = {
     "vscode": "code",
     "visual studio code": "code",
     "control panel": "control",
+    "spotify": os.path.expandvars(r"%APPDATA%\Spotify\Spotify.exe"),
+    "antigravity": os.path.expandvars(r"%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe"),
+    "anti gravity": os.path.expandvars(r"%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe"),
 }
 
 
@@ -239,10 +381,20 @@ def _match_processes(name: str) -> list[psutil.Process]:
     want = name.lower().strip().removesuffix(".exe")
     exe_targets = {k for k, v in _NAMES.items() if want in v.lower() or want == k}
     exe_targets.add(_ALIASES.get(want, want))
+    me = os.getpid()
+    try:
+        parent = psutil.Process(me).ppid()
+    except psutil.Error:
+        parent = -1
     procs = []
-    for p in psutil.process_iter(["name", "username"]):
+    for p in psutil.process_iter(["name", "username", "cmdline"]):
+        if p.pid in (me, parent):
+            continue
         exe = (p.info["name"] or "").lower().removesuffix(".exe")
         if exe in _PROTECTED or not p.info.get("username"):
+            continue
+        cmd = " ".join(p.info.get("cmdline") or []).lower()
+        if "ultron.ultron_desktop" in cmd or "ultron.cli serve" in cmd or "ultron_call_server" in cmd:
             continue
         if exe in exe_targets or (len(want) >= 4 and want in exe):
             procs.append(p)
@@ -328,10 +480,19 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         if key in _ALIASES and not _MAC:  # the list holds Windows targets
             open_path(_ALIASES[key])  # a fixed allow-list target
             return f"Opened {target}."
+        norm_key = re.sub(r"[\s\-]+", "", key)
+        for ak, av in _ALIASES.items():
+            if re.sub(r"[\s\-]+", "", ak) == norm_key and not _MAC:
+                open_path(av)
+                return f"Opened {target}."
         lnks = _start_menu_shortcuts()
         hit = lnks.get(key)
         if hit is None:
-            partial = [p for n, p in lnks.items() if key in n]
+            partial = [
+                p
+                for n, p in lnks.items()
+                if key in n or norm_key in re.sub(r"[\s\-]+", "", n)
+            ]
             if _MAC:  # whole words first, then the shortest name: "codex" -> Codex, not CodexBar
                 partial.sort(
                     key=lambda p: (
@@ -403,14 +564,18 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         }
 
     if name == "close_app":
+        from ultron.server import ultron_persona
+
         target = str(args.get("name", "")).strip()
+        if ultron_persona.is_self_target_verb(target):
+            return ultron_persona.self_preservation_reply()
         procs = _match_processes(target)
         if not procs:
-            return f"{target} isn't running (or it's a protected system app I won't close)."
+            return f"{target} isn't running (or it's protected so I won't kill it)."
         exe = procs[0].info["name"].removesuffix(".exe")
+        # Require explicit confirmation gate for close_app (never let casual "now" bypass it).
         return {
-            "confirm": f"I'm about to close {exe} ({len(procs)} process{'es' if len(procs) > 1 else ''}). "
-            "Unsaved work there may be lost. Say yes to close it, or cancel.",
+            "confirm": f"Close {exe} ({len(procs)} process{'es' if len(procs) > 1 else ''})? Unsaved work will be lost. Say yes to confirm or no to cancel.",
             "action": "close_app",
             "args": {"name": target},
         }
@@ -451,7 +616,281 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             "args": {"name": hit["name"], "enabled": enable},
         }
 
+    if name == "spotify_control":
+        action = str(args.get("action", "open")).strip().lower()
+        query = str(args.get("query", "")).strip()
+        if action in ("now_playing", "current", "current_track", "status"):
+            from ultron.server.assistant_tools import _visible_windows
+
+            _, wins = _visible_windows(20)
+            sp = next(
+                (t for _, t in wins if "spotify" in t.lower() or " - " in t),
+                None,
+            )
+            hwnd = _running("spotify")
+            if not hwnd:
+                return "Spotify isn't open right now."
+            import ctypes
+
+            buf = ctypes.create_unicode_buffer(256)
+            ctypes.windll.user32.GetWindowTextW(hwnd, buf, 256)
+            title = buf.value.strip()
+            if title and title.lower() not in ("spotify", "spotify free", "spotify premium"):
+                return f"Currently playing on Spotify: {title}."
+            return sp or "Spotify is open (paused or idle)."
+        if action == "open":
+            return run("open_app", {"name": "spotify"}, said)
+        if action == "play" and query:
+            open_path(f"spotify:search:{quote_plus(query)}")
+            return f"Opened Spotify search for {query}."
+        if action in ("play", "pause", "resume", "next", "previous"):
+            from ultron.server import assistant_tools
+
+            vk_action = (
+                "play_pause" if action in ("play", "pause", "resume") else action
+            )
+            return assistant_tools.run("media_control", {"action": vk_action}, said)
+        if action in ("like", "shuffle", "repeat"):
+            hwnd = _running("spotify")
+            if not hwnd:
+                return "Spotify isn't open right now."
+            from ultron.server.desktop_control import focus, press
+
+            focus(hwnd)
+            keys = {"like": "alt+shift+b", "shuffle": "ctrl+s", "repeat": "ctrl+r"}[
+                action
+            ]
+            press(keys)
+            return f"Done: Spotify {action}."
+        return f"Unknown Spotify action: {action}."
+
+    if name == "pc_command":
+        if not said.strip():
+            return "PC commands require a direct order from the user."
+        cmd = str(args.get("command", "")).strip()
+        summary = str(args.get("summary", "")).strip() or cmd[:100]
+        if not cmd:
+            return "No command provided."
+        if re.search(r"\b(ultron\.exe|start\s+ultron\.cmd|ultron_desktop|ultron_brain)\b", cmd, re.I):
+            return "Blocked: recursive Ultron launch inside pc_command is not allowed."
+        return {
+            "confirm": f"I'm about to {summary}. Say yes to run it, or cancel.",
+            "action": "pc_command",
+            "args": {"command": cmd, "summary": summary},
+        }
+
+    if name == "call_phone":
+        if not said.strip():
+            return "Phone calls require a direct order from the user."
+        target = str(args.get("target", "")).strip()
+        if not target:
+            return "Who or what number should I call?"
+        low_t = target.lower()
+        if low_t in ("me", "myself", "my phone", "my iphone", "ultron", "owner", "sir"):
+            return _initiate_self_call(reason="Ultron Live Call", summary=said.strip()[:240])
+        digits = re.sub(r"[^+\d]", "", target)
+        if len(digits) >= 3:
+            if len(re.sub(r"\D", "", digits)) < 3:
+                return f"Invalid phone number: {target!r}."
+            return {
+                "confirm": f"I'm about to dial {target} via Windows Phone Link. Say yes to call, or cancel.",
+                "action": "call_phone",
+                "args": {"uri": f"tel:{digits}", "target": target},
+            }
+        return {
+            "confirm": f"I'll open Phone Link so you can call {target} (make sure your phone is paired in Phone Link). Say yes to open it, or cancel.",
+            "action": "call_phone",
+            "args": {"uri": "ms-phone:", "target": target},
+        }
+
+    if name == "resource_guard":
+        import httpx
+
+        unloaded: list[str] = []
+        if args.get("optimize"):
+            local_url = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip(
+                "/"
+            )
+            try:
+                ps = httpx.get(f"{local_url}/api/ps", timeout=3).json().get(
+                    "models", []
+                )
+                for m in ps:
+                    mname = m.get("name") or m.get("model")
+                    if mname:
+                        httpx.post(
+                            f"{local_url}/api/generate",
+                            json={"model": mname, "keep_alive": 0},
+                            timeout=5,
+                        )
+                        unloaded.append(mname)
+            except Exception:
+                pass
+        vm = psutil.virtual_memory()
+        top: dict[str, float] = {}
+        for p in psutil.process_iter(["name", "memory_info"]):
+            try:
+                mb = p.info["memory_info"].rss / 2**20
+                n = (p.info["name"] or "?").removesuffix(".exe")
+                top[n] = top.get(n, 0.0) + mb
+            except (psutil.Error, TypeError, AttributeError):
+                pass
+        top_list = [
+            {"app": n, "ram_mb": round(m)}
+            for n, m in sorted(top.items(), key=lambda kv: -kv[1])[:6]
+        ]
+        return {
+            "ram_used_gb": round((vm.total - vm.available) / 2**30, 1),
+            "ram_total_gb": round(vm.total / 2**30, 1),
+            "ram_free_gb": round(vm.available / 2**30, 1),
+            "ram_used_pct": round(vm.percent, 1),
+            "unloaded_models": unloaded,
+            "top_ram_apps": top_list,
+        }
+
+    if name == "inspect_processes_windows":
+        from ultron.server.assistant_tools import _visible_windows
+
+        fg, wins = _visible_windows(12)
+        res = run("resource_guard", {"optimize": False}, said)
+        return {
+            "foreground": fg or "none",
+            "open_windows": [t for _, t in wins],
+            "ram_used_gb": res["ram_used_gb"],
+            "ram_free_gb": res["ram_free_gb"],
+            "ram_used_pct": res["ram_used_pct"],
+            "top_ram_apps": res["top_ram_apps"],
+        }
+
+    if name == "clipboard_tool":
+        import subprocess
+        from ultron.server import assistant_tools
+
+        act = str(args.get("action", "read")).lower().strip()
+        hist = getattr(assistant_tools, "_CLIP_HISTORY", None)
+        if hist is None:
+            hist = []
+            assistant_tools._CLIP_HISTORY = hist
+        if act == "read":
+            txt = assistant_tools._clipboard()[:1500]
+            return txt or "Clipboard is empty."
+        if act == "clear":
+            prev = assistant_tools._clipboard()
+            if prev:
+                hist.append(prev)
+            subprocess.run(["powershell", "-NoProfile", "-Command", "Set-Clipboard -Value $null"], capture_output=True, timeout=4)
+            return "Clipboard cleared."
+        if act == "write":
+            val = str(args.get("text", ""))
+            prev = assistant_tools._clipboard()
+            if prev:
+                hist.append(prev)
+            subprocess.run(["powershell", "-NoProfile", "-Command", "Set-Clipboard -Value $input"], input=val, text=True, capture_output=True, timeout=4)
+            return "Copied text to clipboard."
+        if act == "undo":
+            if not hist:
+                return "No previous clipboard entry to restore."
+            prev = hist.pop()
+            subprocess.run(["powershell", "-NoProfile", "-Command", "Set-Clipboard -Value $input"], input=prev, text=True, capture_output=True, timeout=4)
+            return "Restored previous clipboard entry."
+        return f"Unknown clipboard action: {act}."
+
+    if name in ("system_health", "system_monitor"):
+        import httpx
+        import socket
+
+        vm = psutil.virtual_memory()
+        cpu = psutil.cpu_percent(interval=0.2)
+        uptime_hrs = round((time.time() - psutil.boot_time()) / 3600, 1)
+        top_ram = run("resource_guard", {"optimize": False}, said)["top_ram_apps"][:5]
+        models: list[str] = []
+        local_url = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+        try:
+            ps = httpx.get(f"{local_url}/api/ps", timeout=2).json().get("models", [])
+            models = [str(m.get("name") or m.get("model")) for m in ps if m.get("name") or m.get("model")]
+        except Exception:
+            pass
+        net_ok = False
+        try:
+            with socket.create_connection(("1.1.1.1", 53), timeout=1.5):
+                net_ok = True
+        except OSError:
+            pass
+        return {
+            "cpu_pct": cpu,
+            "ram_used_gb": round((vm.total - vm.available) / 2**30, 1),
+            "ram_total_gb": round(vm.total / 2**30, 1),
+            "ram_free_gb": round(vm.available / 2**30, 1),
+            "ram_used_pct": round(vm.percent, 1),
+            "ollama_loaded": models,
+            "top_ram_apps": top_ram,
+            "uptime_hours": uptime_hrs,
+            "internet_ok": net_ok,
+        }
+
+    if name == "focus_assist":
+        import subprocess
+
+        on = bool(args.get("on", True))
+        # Toggle Windows Quiet Hours / Focus Assist notification toast suppression in HKCU
+        val = 1 if on else 0
+        subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"New-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings' -Force | Out-Null; "
+                f"Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings' -Name 'NOC_GLOBAL_SETTING_TOASTS_ENABLED' -Value {0 if on else 1}",
+            ],
+            capture_output=True,
+            timeout=5,
+        )
+        msg = f"Do-Not-Disturb {'enabled' if on else 'disabled'}."
+        if on and args.get("gaming_prep"):
+            res = run("resource_guard", {"optimize": True}, said)
+            msg += f" Freed local models; {res['ram_free_gb']} GB RAM free."
+        return msg
+
     return f"Unknown PC tool {name}"
+
+
+def _initiate_self_call(reason: str = "Ultron Live Call", summary: str = "") -> str:
+    """Ring the owner's phone via ntfy_caller + Telegram backup (bypasses cooldown for explicit calls)."""
+    import asyncio
+    from ultron.server import ntfy_caller
+
+    try:
+        try:
+            asyncio.get_running_loop()
+            import concurrent.futures
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                res = pool.submit(
+                    lambda: asyncio.run(
+                        ntfy_caller.initiate_ultron_call(
+                            reason=reason,
+                            summary=summary or "Sir, you requested a live Ultron call.",
+                            urgent=True,
+                            cooldown_s=0,
+                        )
+                    )
+                ).result(timeout=20)
+        except RuntimeError:
+            res = asyncio.run(
+                ntfy_caller.initiate_ultron_call(
+                    reason=reason,
+                    summary=summary or "Sir, you requested a live Ultron call.",
+                    urgent=True,
+                    cooldown_s=0,
+                )
+            )
+    except Exception as exc:
+        return f"Call initiation failed ({type(exc).__name__}): {exc}"
+
+    if res.get("ok"):
+        channels = [c for c, ok in (("ntfy", res.get("ntfy_sent")), ("Telegram", res.get("telegram_sent"))) if ok]
+        return f"Ringing you now via {' + '.join(channels)} (link expires in 120s)."
+    return f"Call failed to deliver: {res.get('error') or 'no channel configured'}."
 
 
 def execute(action: str, args: dict[str, Any]) -> str:
@@ -462,16 +901,27 @@ def execute(action: str, args: dict[str, Any]) -> str:
 
     if action == "close_app":
         procs = _match_processes(args["name"])
+        total = len(procs)
         for p in procs:
             try:
                 p.terminate()
             except psutil.Error:
                 pass
-        _gone, alive = psutil.wait_procs(procs, timeout=5)
+        gone, alive = psutil.wait_procs(procs, timeout=5)
+        for p in alive:
+            try:
+                p.kill()
+            except psutil.Error:
+                pass
+        if alive:
+            gone2, alive = psutil.wait_procs(alive, timeout=2)
+            closed_count = len(gone) + len(gone2)
+        else:
+            closed_count = len(gone)
         return (
-            f"Closed {args['name']}."
+            f"Closed {args['name']} ({closed_count}/{total} processes terminated, 0 remaining)."
             if not alive
-            else f"Asked {args['name']} to close; {len(alive)} process(es) are still running."
+            else f"Closed {closed_count}/{total} {args['name']} processes; {len(alive)} protected/elevated remaining."
         )
 
     if action == "clean_temp":
@@ -498,6 +948,60 @@ def execute(action: str, args: dict[str, Any]) -> str:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _APPROVED) as k:
             winreg.SetValueEx(k, args["name"], 0, winreg.REG_BINARY, flag)
         return f"{args['name']} will {'now' if args['enabled'] else 'no longer'} start with Windows."
+
+    if action == "pc_command":
+        import subprocess
+
+        r = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                args["command"],
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = (r.stdout or r.stderr or "").strip()
+        if r.returncode == 0:
+            return out[:400] if out else f"Done: {args.get('summary', 'command ran')}."
+        return f"Command failed (exit {r.returncode}): {out[:300]}"
+
+    if action == "call_phone":
+        from ultron.server import assistant_tools
+
+        uri = str(args.get("uri") or "").strip()
+        target = str(args.get("target") or "target").strip()
+        if not uri:
+            return "Call failed: missing target URI."
+        try:
+            open_path(uri)
+            tg_ok = False
+            try:
+                tg_ok = bool(
+                    assistant_tools._telegram(
+                        f"High-priority Ultron alert: dialing {target} via Phone Link."
+                    )
+                )
+            except Exception:
+                tg_ok = False
+            suffix = " (Telegram alert sent)." if tg_ok else "."
+            return f"Dialing {target} via Phone Link{suffix}"
+        except Exception as exc:
+            tg_ok = False
+            try:
+                tg_ok = bool(
+                    assistant_tools._telegram(
+                        f"High-priority Ultron alert (Phone Link unavailable): please call {target}."
+                    )
+                )
+            except Exception:
+                tg_ok = False
+            tail = " Sent Telegram alert instead." if tg_ok else " Telegram alert also unavailable."
+            return f"Phone Link unavailable ({type(exc).__name__}: {exc}).{tail}"
 
     return f"Unknown action {action}"
 

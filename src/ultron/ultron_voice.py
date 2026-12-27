@@ -17,7 +17,7 @@ import numpy as np
 
 VOICE = os.environ.get("ULTRON_VOICE", "en-US-ChristopherNeural")
 PITCH = os.environ.get("ULTRON_PITCH", "-12Hz")
-RATE = os.environ.get("ULTRON_RATE", "-6%")
+RATE = os.environ.get("ULTRON_RATE", "+16%")
 # Hindi (Devanagari) read by an English voice comes out mangled: it gets a Hindi voice.
 HINDI_VOICE = os.environ.get("ULTRON_HINDI_VOICE", "hi-IN-MadhurNeural")
 # Hindi in Latin letters ("haan sir, koi aur baat") too: the model often writes it that
@@ -41,28 +41,14 @@ def is_hindi(text: str) -> bool:
 
 
 def fx(audio: np.ndarray, sr: int, amount: float | None = None) -> np.ndarray:
-    """Metallic resonance + a second, slightly late voice + a faint digital buzz."""
-    from scipy.signal import butter, lfilter
+    """Metallic resonance + subtle downward pitch shift + short-delay reverb."""
+    from ultron import voice_fx
 
     k = float(os.environ.get("ULTRON_FX", "1")) if amount is None else amount
-    x = audio.mean(axis=1) if audio.ndim > 1 else audio
-    x = x.astype(np.float32)
-    if k <= 0:
-        return x
-    d = int(sr * 0.0085)  # ~118 Hz comb = hollow metal-mask ring
-    a = np.zeros(d + 1)
-    a[0], a[d] = 1.0, -0.5
-    comb = lfilter([1.0], a, x)
-    late = np.concatenate([np.zeros(int(sr * 0.021), np.float32), x])[
-        : len(x)
-    ]  # layered "many voices"
-    b, a2 = butter(2, 260 / (sr / 2))
-    low = lfilter(b, a2, x)
-    t = np.arange(len(x)) / sr
-    ring = x * np.sin(2 * np.pi * 46 * t)
-    y = x + k * (0.32 * comb + 0.28 * late + 0.55 * low + 0.12 * ring)
-    peak = float(np.max(np.abs(y))) or 1.0
-    return (y / peak * 0.9).astype(np.float32)
+    if k <= 0 or not voice_fx.fx_enabled():
+        x = audio.mean(axis=1) if audio.ndim > 1 else audio
+        return x.astype(np.float32)
+    return voice_fx.process_audio(audio, sr)
 
 
 def warm() -> None:

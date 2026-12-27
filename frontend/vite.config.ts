@@ -47,7 +47,7 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-        navigateFallbackDenylist: [/^\/v1\//, /^\/health/, /^\/dashboard/, /^\/api\//],
+        navigateFallbackDenylist: [/^\/v1\//, /^\/health/, /^\/dashboard/, /^\/api\//, /^\/call/, /^\/ws\//, /^\/hangup/],
       },
     }),
   ],
@@ -86,6 +86,19 @@ export default defineConfig({
       },
       '/health': apiTarget,
       '/api': apiTarget,
+      '/call': {
+        target: 'http://127.0.0.1:8765',
+        changeOrigin: true,
+      },
+      '/ws/call': {
+        target: 'http://127.0.0.1:8765',
+        changeOrigin: true,
+        ws: true,
+      },
+      '/hangup': {
+        target: 'http://127.0.0.1:8765',
+        changeOrigin: true,
+      },
       // Voice mode talks to the local OmniRoute gateway directly: ~0.3s to
       // first token vs ~4.6s through the agent server's tool-laden prompt.
       '/omni': {

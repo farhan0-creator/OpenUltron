@@ -82,6 +82,9 @@ def _db() -> sqlite3.Connection:
     con.execute(
         "CREATE TABLE IF NOT EXISTS usage (day TEXT, app TEXT, seconds INTEGER, PRIMARY KEY (day, app))"
     )
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS hourly_usage (day TEXT, hour INTEGER, app TEXT, seconds INTEGER, PRIMARY KEY (day, hour, app))"
+    )
     return con
 
 
@@ -124,9 +127,15 @@ def _loop() -> None:
             app = _foreground_app()
             _current = app or ""
             if app:
+                today = date.today().isoformat()
+                hr = time.localtime().tm_hour
                 con.execute(
                     "INSERT INTO usage VALUES (?, ?, ?) ON CONFLICT(day, app) DO UPDATE SET seconds = seconds + ?",
-                    (date.today().isoformat(), app, INTERVAL_S, INTERVAL_S),
+                    (today, app, INTERVAL_S, INTERVAL_S),
+                )
+                con.execute(
+                    "INSERT INTO hourly_usage VALUES (?, ?, ?, ?) ON CONFLICT(day, hour, app) DO UPDATE SET seconds = seconds + ?",
+                    (today, hr, app, INTERVAL_S, INTERVAL_S),
                 )
                 con.commit()
         except Exception:
@@ -164,6 +173,27 @@ def usage(day: str = "today", top: int = 10) -> dict[str, Any]:
         "total_minutes": round(sum(s for _, s in rows) / 60),
         "apps": [{"app": a, "minutes": round(s / 60, 1)} for a, s in rows],
         "current_app": _current or None,
+    }
+
+
+def routine_summary(hour: int | None = None) -> dict[str, Any]:
+    """Summarize what the user usually does at this hour and the next hour."""
+    now_hr = time.localtime().tm_hour if hour is None else hour
+    next_hr = (now_hr + 1) % 24
+    with _db() as con:
+        now_rows = con.execute(
+            "SELECT app, SUM(seconds) as tot FROM hourly_usage WHERE hour = ? GROUP BY app ORDER BY tot DESC LIMIT 3",
+            (now_hr,),
+        ).fetchall()
+        next_rows = con.execute(
+            "SELECT app, SUM(seconds) as tot FROM hourly_usage WHERE hour = ? GROUP BY app ORDER BY tot DESC LIMIT 3",
+            (next_hr,),
+        ).fetchall()
+    return {
+        "hour": now_hr,
+        "next_hour": next_hr,
+        "now_apps": [{"app": a, "minutes": round(s / 60, 1)} for a, s in now_rows],
+        "next_apps": [{"app": a, "minutes": round(s / 60, 1)} for a, s in next_rows],
     }
 
 

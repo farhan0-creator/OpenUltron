@@ -117,6 +117,7 @@ NAMES = {t["function"]["name"] for t in TOOLS}
 
 _RISKY = re.compile(
     r"\b(delete|remove|erase|format|uninstall|install|send|post|publish|submit|buy|pay|purchase|order|"
+    r"place order|checkout|check out|proceed to pay|confirm order|pay now|"
     r"transfer|empty recycle|reset|sign out|log ?out|shut ?down|restart|turn off|allow|grant|accept|agree)\b"
     r"|^close( tab| window)?$",  # the browser's own Close shuts every tab
     re.I,
@@ -355,11 +356,19 @@ def type_text(text: str, newline: str = "enter") -> None:
 
 
 def _edge_or_stand_in() -> str:
-    """The prompts and instant commands say "Edge"; a PC without it uses Brave."""
+    """Return whichever browser is actually open, or an installed browser (Chrome/Brave/Edge)."""
+    for cand in ("chrome", "brave", "edge", "firefox"):
+        if _find_hwnd(cand, _APPS.get(cand, cand)):
+            return cand
     from ultron.server.browser_control import _browser_binary
 
-    exe = _browser_binary().get("executable_path", "")
-    return "brave" if "brave" in exe.lower() else "edge"
+    info = _browser_binary()
+    exe = (info.get("executable_path") or info.get("channel") or "").lower()
+    if "chrome" in exe:
+        return "chrome"
+    if "brave" in exe:
+        return "brave"
+    return "edge"
 
 
 def _window(app: str) -> Any:
@@ -369,20 +378,38 @@ def _window(app: str) -> Any:
     want = (app or "").lower().strip().removesuffix(".exe")
     if not want or want in {"active", "current", "this"}:
         return auto.ControlFromHandle(_front())
-    if want in {"edge", "microsoft edge"}:
+    if want in {"browser", "web browser"}:
+        want = _edge_or_stand_in()
+    elif want in {"edge", "microsoft edge"} and not _find_hwnd(want, _APPS.get(want, want)):
         want = _edge_or_stand_in()
     hwnd = _find_hwnd(want, _APPS.get(want, want))
+    if hwnd and _user32.IsIconic(hwnd):
+        focus(hwnd)
+        time.sleep(0.2)
     return auto.ControlFromHandle(hwnd) if hwnd else None
 
 
+_IGNORED_OVERLAYS = {"windows input experience", "textinputhost", "applicationframehost"}
+
+
 def _ours(hwnd: int) -> bool:
-    """Ultron's own window: the HUD (titled "Ultron"), or the orb, pill and cursor
-    (this process)."""
+    """Ultron's own window or hidden Windows overlay (never target TextInputHost)."""
     pid = w.DWORD()
     _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     buf = ctypes.create_unicode_buffer(64)
     _user32.GetWindowTextW(hwnd, buf, 64)
-    return buf.value == "Ultron" or pid.value == _kernel32.GetCurrentProcessId()
+    title_l = buf.value.strip().lower()
+    if buf.value == "Ultron" or pid.value == _kernel32.GetCurrentProcessId():
+        return True
+    if title_l in _IGNORED_OVERLAYS:
+        return True
+    try:
+        exe = psutil.Process(pid.value).name().lower().removesuffix(".exe")
+        if exe in _IGNORED_OVERLAYS:
+            return True
+    except psutil.Error:
+        pass
+    return False
 
 
 def _front() -> int:
@@ -450,6 +477,14 @@ _APPS = {
     "calculator": "calculatorapp",
     "notepad": "notepad",
     "terminal": "windowsterminal",
+    "task manager": "taskmgr",
+    "taskmgr": "taskmgr",
+    "command prompt": "cmd",
+    "powershell": "powershell",
+    "paint": "mspaint",
+    "spotify": "spotify",
+    "discord": "discord",
+    "steam": "steam",
 }
 
 
@@ -517,8 +552,8 @@ def _find_hwnd(want: str, alias: str, min_rank: int = 1) -> int | None:
             except psutil.Error:
                 exes[pid.value] = ""
         exe = exes[pid.value]
-        if buf.value == "Ultron" or _automated(pid.value):
-            return True  # Ultron's own HUD window or its own browser, never "the user's Edge"
+        if buf.value == "Ultron" or exe in _IGNORED_OVERLAYS or buf.value.strip().lower() in _IGNORED_OVERLAYS or _automated(pid.value):
+            return True  # Ultron's own HUD window, hidden overlay, or its own browser
         # UWP apps (Calculator, Settings) live in an ApplicationFrameHost window
         # titled with the app's name, so the title match covers them.
         # The app itself beats a window that only mentions it in its title (a browser
@@ -924,7 +959,11 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             return execute("keys", {"keys": combo, "app": app})
 
         win = _window(app)
+        if win is None and name == "desktop_elements":
+            win = _window("")
         if win is None:
+            if name == "desktop_elements":
+                return {"window": "Desktop", "elements": [], "note": f"No window matched '{app or 'foreground'}'."}
             return f"I can't see a window for {app}. Is it open?"
 
         if name == "desktop_elements":

@@ -97,11 +97,39 @@ def _loop() -> None:  # noqa: PLR0915
     bw, bh = round(BOX[0] * k), round(BOX[1] * k)
     tx, ty = TIP[0] * k, TIP[1] * k
 
+    u32.GetDpiForWindow.argtypes = [w.HWND]
+    u32.ShowWindow.argtypes = [w.HWND, ctypes.c_int]
+    u32.UpdateLayeredWindow.argtypes = [
+        w.HWND,
+        w.HDC,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        w.HDC,
+        ctypes.c_void_p,
+        w.COLORREF,
+        ctypes.c_void_p,
+        w.DWORD,
+    ]
+    u32.GetDC.argtypes = [w.HWND]
+    u32.GetDC.restype = w.HDC
+    g32.CreateCompatibleDC.argtypes = [w.HDC]
+    g32.CreateCompatibleDC.restype = w.HDC
+    g32.CreateDIBSection.argtypes = [
+        w.HDC,
+        ctypes.c_void_p,
+        w.UINT,
+        ctypes.POINTER(ctypes.c_void_p),
+        w.HANDLE,
+        w.DWORD,
+    ]
+    g32.CreateDIBSection.restype = w.HBITMAP
+    g32.SelectObject.argtypes = [w.HDC, w.HGDIOBJ]
+    g32.SelectObject.restype = w.HGDIOBJ
+
     screen = u32.GetDC(None)
     mem = g32.CreateCompatibleDC(screen)
     bmi = _BMI(ctypes.sizeof(_BMI), bw, -bh, 1, 32, 0, 0, 0, 0, 0, 0)  # top-down
     bits = ctypes.c_void_p()
-    g32.CreateDIBSection.restype = w.HBITMAP
     dib = g32.CreateDIBSection(mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
     g32.SelectObject(mem, dib)
     blend = _Blend(0, 0, 255, 1)  # AC_SRC_ALPHA: per-pixel

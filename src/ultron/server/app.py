@@ -485,8 +485,10 @@ def create_app(
     from ultron import ultron_voice
     from ultron.server import app_tracker, assistant_tools
     from ultron.server.ultron_brain import ultron_router
+    from ultron.server.ultron_router import app as fused_router_app
 
     app.include_router(ultron_router)
+    app.mount("/fused", fused_router_app)
     ultron_voice.warm()  # first spoken reply otherwise waits on scipy's import
     app_tracker.start()  # Windows app-usage sampler (app names only, local DB)
     assistant_tools.start()  # reminders + daily morning brief

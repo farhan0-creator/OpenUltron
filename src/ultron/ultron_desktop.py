@@ -75,9 +75,20 @@ _WAKE_PREFIX = re.compile(r"^\W*(hey|hi|he|okay|ok)?\W*" + _ULTRON + r"\b\W*", r
 _WAKE_ANY = re.compile(
     r"\b" + _ULTRON + r"\b", re.I
 )  # detection: "Ultron" anywhere in the burst
-_STT_HINTS = "Ultron, bug bounty, recon, scope, findings, Telegram, Gmail, calendar, reminder, YouTube, Chrome."
+_STT_HINTS = (
+    "Ultron, open, close, maximize, minimize, full screen, sleep, lock, restart, shut down, "
+    "Task Manager, Notepad, Chrome, Edge, Settings, Pilot mode, stop, cancel, yes, no, "
+    "volume, mute, pause, resume, bug bounty, Telegram, Gmail, calendar, reminder, YouTube."
+)
 _VIRTUAL = re.compile(
-    r"virtual|oculus|vad|stereo mix|sound mapper|hands-free|cable|voicemeeter", re.I
+    r"virtual|oculus|vad|stereo mix|sound mapper|primary sound capture|hands-free|"
+    r"cable|vb-audio|voicemeeter|loopback|what u hear|wave out|system audio|"
+    r"steam streaming|blackhole|soundflower|speakers|render|line in|aux",
+    re.I,
+)
+_MEDIA_NOISE = re.compile(
+    r"^(thank you( all)? for watching|thanks for watching|subscribe|like and subscribe|\[music\]|♪+|\s*)$",
+    re.I,
 )
 
 
@@ -99,7 +110,7 @@ def save_settings(s: dict) -> None:
 
 
 def load_env() -> None:
-    """Same environment as 'Start Ultron.cmd' (keys stay in memory, never logged)."""
+    """Same environment as 'Start Ultron.cmd' (.env takes precedence over cloud-keys.env; never logged)."""
     for k, v in {
         "OMNIROUTE_SERVER_HOST": "127.0.0.1",
         "ULTRON_NUM_CTX": "8192",
@@ -108,15 +119,21 @@ def load_env() -> None:
     }.items():
         os.environ.setdefault(k, v)
     os.environ["PATH"] += os.pathsep + r"C:\Program Files\eSpeak NG"
-    try:
-        for line in KEYS.read_text(encoding="utf-8-sig").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                if v.strip():
-                    os.environ[k.strip()] = v.strip()
-    except OSError:
-        log.warning("No key file at %s", KEYS)
+    repo_env = Path(__file__).resolve().parents[2] / ".env"
+    for env_path in (KEYS, repo_env):
+        try:
+            if not env_path.is_file():
+                continue
+            for line in env_path.read_text(encoding="utf-8-sig").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    val = v.strip().strip('"').strip("'")
+                    if val:
+                        os.environ[k.strip()] = val
+        except OSError:
+            if env_path == KEYS:
+                log.warning("No key file at %s", KEYS)
 
 
 def _port_open(port: int) -> bool:
@@ -168,11 +185,8 @@ def _api_port() -> int:
 
 
 def _uses_local_omniroute() -> bool:
-    """False when OMNIROUTE_URL points elsewhere or ULTRON_PROVIDER skips OmniRoute."""
-    if os.environ.get("ULTRON_PROVIDER"):
-        return False
-    url = urlparse(os.environ.get("OMNIROUTE_URL", "http://127.0.0.1:20128"))
-    return url.hostname in ("127.0.0.1", "localhost", "::1") and url.port == 20128
+    """Disabled: Ultron uses the direct 3-provider fused router instead of local OmniRoute/FreeLLMAPI."""
+    return False
 
 
 def _stt_language() -> str:
@@ -279,6 +293,24 @@ def stop_services() -> None:
             p.terminate()
         except psutil.Error:
             pass
+    # Also stop Ollama / llama server and any orphaned ultron.cli backend workers.
+    me = os.getpid()
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            if proc.pid == me:
+                continue
+            pname = (proc.info.get("name") or "").lower()
+            cmd = " ".join(proc.info.get("cmdline") or []).lower()
+            if (
+                pname in ("ollama.exe", "ollama app.exe", "ollama_llama_server.exe")
+                or pname.startswith("ollama")
+                or "ultron.cli" in cmd
+            ):
+                for c in proc.children(recursive=True):
+                    c.terminate()
+                proc.terminate()
+        except psutil.Error:
+            pass
 
 
 def set_autostart(on: bool) -> None:
@@ -286,10 +318,13 @@ def set_autostart(on: bool) -> None:
 
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
         if on:
-            exe = ROOT / ".venv" / "Scripts" / "pythonw.exe"
-            winreg.SetValueEx(
-                k, "Ultron", 0, winreg.REG_SZ, f'"{exe}" -m ultron.ultron_desktop'
-            )
+            launcher = ROOT / "Ultron.exe"
+            if launcher.exists():
+                cmd = f'"{launcher}"'
+            else:
+                exe = ROOT / ".venv" / "Scripts" / "pythonw.exe"
+                cmd = f'"{exe}" -m ultron.ultron_desktop'
+            winreg.SetValueEx(k, "Ultron", 0, winreg.REG_SZ, cmd)
         else:
             try:
                 winreg.DeleteValue(k, "Ultron")
@@ -392,6 +427,16 @@ class Mouth:
         import sounddevice as sd
 
         self.gen += 1
+        while not self.q.empty():
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
+        while not self.ready.empty():
+            try:
+                self.ready.get_nowait()
+            except queue.Empty:
+                break
         sd.stop()
         if self._sapi is not None:
             try:
@@ -417,6 +462,7 @@ class Mouth:
 
         if self._sapi is None:
             self._sapi = comtypes.client.CreateObject("SAPI.SpVoice")
+            self._sapi.Rate = int(os.environ.get("ULTRON_SAPI_RATE", "2"))
         self._sapi.Speak(text, 1)  # async
         while gen == self.gen and not self._sapi.WaitUntilDone(100):
             pass
@@ -483,9 +529,9 @@ def _persona(text: str) -> str:
 
 class Brain:
     SYSTEM = (
-        "You are Ultron, the user's personal AI assistant, created by your creator. Address the user as 'sir'. "
-        "Your manner is calm, confident, precise and a little dramatic, but always loyal and helpful to the user. "
-        "You are speaking out loud: answer in one to three short sentences, no lists or markdown."
+        "You are Ultron — dry, composed, sharp, slightly cocky peer. Never cringey, never corporate, "
+        "never 'As an AI'. Read subtext/jokes/banter first instead of treating every verb as a shell command. "
+        "You are speaking out loud: 1–2 punchy sentences, no lists or markdown."
     )
 
     def __init__(self, mouth: Mouth):
@@ -494,20 +540,18 @@ class Brain:
 
     @classmethod
     def system_prompt(cls) -> str:
+        from ultron.server import ultron_persona
+
+        base = ultron_persona.build_system_instruction("voice")
         reply_language = os.environ.get("ULTRON_REPLY_LANGUAGE", "").strip()
         if not reply_language:
-            return cls.SYSTEM
-        return f"{cls.SYSTEM} Always reply in {reply_language}, whatever language the request is in."
+            return base
+        return f"{base}\n\nAlways reply in {reply_language}, whatever language the request is in."
 
-    def ask(self, text: str, on_text=None) -> str:
+    def ask(self, text: str, on_text=None, raw_text: str = "") -> str:
         self.history.append({"role": "user", "content": text})
         messages = [
             {"role": "system", "content": self.system_prompt()},
-            {"role": "user", "content": "Who are you, and are you made by NVIDIA?"},
-            {
-                "role": "assistant",
-                "content": "I am Ultron, sir, an Artificial Intelligence created by your creator.",
-            },
             *self.history[-12:],
         ]
         gen = self.mouth.gen
@@ -534,51 +578,148 @@ class Brain:
                         pending = pending[m.end() :]
         except Exception as exc:
             log.warning("Brain request failed: %s", exc)
-            full = full or "Sorry sir, I can't reach my brain right now."
+            full = full or f"Brain request failed ({type(exc).__name__})."
             pending = pending or full
-        if gen == self.mouth.gen:
+        if gen == self.mouth.gen and pending.strip():
             self.mouth.say(_persona(pending))
         # History goes back to the cloud, so it keeps "my creator" (no name).
-        self.history.append({"role": "assistant", "content": full.strip()})
+        user_clean = re.sub(r"\b(?:id|ts|turn_id)=\S+", "", text).strip()
+        reply_clean = re.sub(r"\b\d+\s*(?:bytes|kb|ms)\b|\bremaining\s*\.{2,}$", "", full, flags=re.I).strip()
+        self.history.append({"role": "assistant", "content": reply_clean})
+        if user_clean and reply_clean:
+            try:
+                ts = time.time()
+                eid = f"desk-{int(ts * 1000)}"
+                httpx.post(
+                    f"{API}/v1/ultron/history",
+                    json={
+                        "entries": [
+                            {
+                                "id": f"{eid}-u",
+                                "ts": ts,
+                                "role": "user",
+                                "text": user_clean,
+                                **({"raw_text": raw_text[:400]} if raw_text and raw_text != user_clean else {}),
+                            },
+                            {"id": f"{eid}-a", "ts": ts + 0.01, "role": "ultron", "text": reply_clean},
+                        ]
+                    },
+                    timeout=3,
+                )
+            except Exception:
+                pass
         return full
 
 
 # -- ears ------------------------------------------------------------------------------------
 
 
-def pick_mic(wanted: str) -> int | None:
+_ACTIVE_MIC_NAME: str = ""
+
+
+def active_mic_name() -> str:
+    """Return the currently active hardware microphone name, or the configured preference."""
+    if _ACTIVE_MIC_NAME:
+        return _ACTIVE_MIC_NAME
+    idx = pick_mic(load_settings().get("mic", ""))
+    if idx is not None:
+        try:
+            import sounddevice as sd
+
+            return str(sd.query_devices(idx)["name"])
+        except Exception:
+            pass
+    return ""
+
+
+def _mic_env_config() -> tuple[str, str]:
+    """Read MIC_DEVICE_NAME and MIC_DEVICE_INDEX from .env / environment."""
+    env_map: dict[str, str] = {}
+    try:
+        from ultron.server.ultron_router import load_env_keys
+
+        env_map = load_env_keys()
+    except Exception:
+        pass
+    name = (env_map.get("MIC_DEVICE_NAME") or os.environ.get("MIC_DEVICE_NAME") or "").strip()
+    idx = (env_map.get("MIC_DEVICE_INDEX") or os.environ.get("MIC_DEVICE_INDEX") or "").strip()
+    return name, idx
+
+
+def _is_hardware_mic(dev: dict, hostapi_name: str = "") -> bool:
+    name = str(dev.get("name") or "")
+    if int(dev.get("max_input_channels") or 0) <= 0:
+        return False
+    if "loopback" in hostapi_name.lower():
+        return False
+    return not _VIRTUAL.search(name)
+
+
+def _mic_alive(idx: int) -> bool:
+    """Return True if the input device produces non-flatline audio."""
+    import numpy as np
     import sounddevice as sd
 
-    mme = next(i for i, h in enumerate(sd.query_hostapis()) if h["name"] == "MME")
+    try:
+        with sd.InputStream(device=idx, channels=1, samplerate=16000, dtype="int16", blocksize=1280) as s:
+            peak = max(int(np.max(np.abs(s.read(1280)[0][:, 0]))) for _ in range(3))
+        return peak > 3
+    except Exception:
+        return False
+
+
+def pick_mic(wanted: str) -> int | None:
+    """Pick an explicit hardware microphone; never select loopback, Stereo Mix, or virtual audio."""
+    import sounddevice as sd
+
+    hostapis = {i: h["name"] for i, h in enumerate(sd.query_hostapis())}
+    mme = next((i for i, n in hostapis.items() if n == "MME"), None)
+    all_devs = list(sd.query_devices())
     mics = [
         (i, d["name"])
-        for i, d in enumerate(sd.query_devices())
-        if d["max_input_channels"] > 0 and d["hostapi"] == mme
+        for i, d in enumerate(all_devs)
+        if (mme is None or d["hostapi"] == mme) and _is_hardware_mic(d, hostapis.get(d["hostapi"], ""))
     ]
-    if wanted:
-        hit = next((i for i, n in mics if wanted.lower() in n.lower()), None)
+
+    env_name, env_idx = _mic_env_config()
+    if env_idx.isdigit():
+        idx_num = int(env_idx)
+        if 0 <= idx_num < len(all_devs):
+            d = all_devs[idx_num]
+            if _is_hardware_mic(d, hostapis.get(d["hostapi"], "")):
+                return idx_num
+            log.warning("MIC_DEVICE_INDEX=%s (%s) rejected as virtual/loopback", env_idx, d.get("name"))
+
+    target = wanted.strip() or env_name
+    if target:
+        hit = next((i for i, n in mics if target.lower() in n.lower()), None)
         if hit is not None:
             return hit
+
     default = sd.default.device[0]
-    if (
-        default is not None
-        and default >= 0
-        and not _VIRTUAL.search(sd.query_devices(default)["name"])
-    ):
-        return default
-    return next((i for i, n in mics if not _VIRTUAL.search(n)), None)
+    candidates: list[int] = []
+    if default is not None and default >= 0 and default < len(all_devs):
+        d = all_devs[default]
+        if _is_hardware_mic(d, hostapis.get(d["hostapi"], "")):
+            candidates.append(default)
+    for i, _n in mics:
+        if i not in candidates:
+            candidates.append(i)
+    for i in candidates:
+        if _mic_alive(i):
+            return i
+    return candidates[0] if candidates else None
 
 
 def list_mics() -> list[str]:
     import sounddevice as sd
 
-    mme = next(i for i, h in enumerate(sd.query_hostapis()) if h["name"] == "MME")
+    hostapis = {i: h["name"] for i, h in enumerate(sd.query_hostapis())}
+    mme = next((i for i, n in hostapis.items() if n == "MME"), None)
     return [
         d["name"]
         for d in sd.query_devices()
-        if d["max_input_channels"] > 0
-        and d["hostapi"] == mme
-        and not _VIRTUAL.search(d["name"])
+        if (mme is None or d["hostapi"] == mme) and _is_hardware_mic(d, hostapis.get(d["hostapi"], ""))
     ]
 
 
@@ -591,6 +732,7 @@ class Ears:
     def __init__(self, app: UltronApp):
         self.app = app
         self.restart = threading.Event()
+        self._pending_intent: dict | None = None
 
     def _models(self):
         from faster_whisper import WhisperModel
@@ -624,8 +766,12 @@ class Ears:
         wake, stt = self._models()
         log.info("Ears ready")
         voice_id.ensure_model()  # first start: fetch it now, for the voice setup
-        while True:
+        while not getattr(self.app, "done", False):
             self.restart.clear()
+            if not self.app.s.get("listening", True) or self.app.hud_listening:
+                self.app.set_state("paused")
+                time.sleep(0.25)
+                continue
             dev = pick_mic(self.app.s["mic"])
             try:
                 with sd.InputStream(
@@ -635,12 +781,13 @@ class Ears:
                     blocksize=CHUNK,
                     device=dev,
                 ) as stream:
-                    log.info(
-                        "Listening on %s",
-                        sd.query_devices(dev)["name"]
+                    global _ACTIVE_MIC_NAME
+                    _ACTIVE_MIC_NAME = (
+                        str(sd.query_devices(dev)["name"])
                         if dev is not None
-                        else "default mic",
+                        else "default mic"
                     )
+                    log.info("Listening on %s (mic-only)", _ACTIVE_MIC_NAME)
                     self._loop(stream, wake, stt)
             except Exception:
                 log.warning("Microphone error; retrying in 5 s", exc_info=True)
@@ -658,25 +805,49 @@ class Ears:
     def _loop(self, stream, wake, stt) -> None:
         s = self.app.s
         mouth = self.app.mouth
-        noise = 300.0
+        noise = 160.0
+        try:
+            settings_mtime = SETTINGS.stat().st_mtime
+        except OSError:
+            settings_mtime = 0.0
+        last_stat = time.time()
         # The 0.4 s before the trigger: the soft start of "Ul-tron" is under the
         # loudness bar, and Whisper hears nothing without it.
         pre: collections.deque = collections.deque(maxlen=5)
-        while not self.restart.is_set():
-            chunk = stream.read(CHUNK)[0][:, 0]
-            if not s["listening"] or self.app.hud_listening:
+        while not self.restart.is_set() and not getattr(self.app, "done", False):
+            from ultron import wake_word
+
+            if time.time() - last_stat > 2.0:
+                last_stat = time.time()
+                try:
+                    mt = SETTINGS.stat().st_mtime
+                    if mt != settings_mtime:
+                        settings_mtime = mt
+                        self.app.s.update(load_settings())
+                        self.restart.set()
+                        return
+                except OSError:
+                    pass
+
+            if not s["listening"] or self.app.hud_listening or not wake_word.is_enabled():
                 self.app.set_state("paused")
+                return
+            if mouth.speaking:  # pause wake-word capture while Ultron is speaking
+                time.sleep(0.15)
                 continue
+            chunk = stream.read(CHUNK)[0][:, 0]
             level = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
+            strict_wake = os.environ.get("ULTRON_WAKE_PREFIX_ONLY", "").strip().lower() in ("1", "true", "yes")
             follow = (
-                not mouth.speaking
+                not strict_wake
+                and not mouth.speaking
                 and time.time() - mouth.last_spoke < s["follow_up_s"]
                 and self.app.conversing
             )
             # While Ultron talks (and for the room's echo just after) its own voice reaches the
             # mic, so only a much louder voice counts.
-            echoing = mouth.speaking or time.time() - mouth.last_spoke < 0.6
-            loud = level > max(noise * (6 if echoing else 3), 500)
+            echoing = mouth.speaking or time.time() - mouth.last_spoke < 1.2
+            loud = level > max(noise * (3.5 if echoing else 1.8), 650 if echoing else 320)
             if follow and loud:
                 self.app.set_state("hearing")
                 self._hear(stream, stt, [*pre, chunk], noise, wake_word=False)
@@ -690,7 +861,7 @@ class Ears:
                     frames.append(c)
                     lv = float(np.sqrt(np.mean(c.astype(np.float32) ** 2)))
                     peak = max(peak, lv)
-                    quiet = quiet + 1 if lv < max(noise * 1.8, 250) else 0
+                    quiet = quiet + 1 if lv < max(noise * 1.35, 180) else 0
                 audio = np.concatenate([*pre, *frames]).astype(np.float32) / 32768.0
                 audio = np.concatenate(
                     [audio, np.zeros(SR // 4, np.float32)]
@@ -704,7 +875,12 @@ class Ears:
                 frames = [*pre, *frames]
                 pre.clear()
                 heard = self.burst_text(wake, audio)
-                if _WAKE_ANY.search(heard) and voice_id.is_owner(audio):
+                if not heard or _MEDIA_NOISE.search(heard.strip()) or mouth.echo(heard):
+                    continue
+                wake_hit = (
+                    _WAKE_PREFIX.match(heard) if strict_wake else _WAKE_ANY.search(heard)
+                )
+                if wake_hit and voice_id.is_owner(audio):
                     mouth.stop()
                     self.app.set_state("hearing")
                     self._hear(stream, stt, frames, noise, wake_word=True)
@@ -722,7 +898,7 @@ class Ears:
                     self._hear(stream, stt, frames, noise, wake_word=False)
             else:
                 pre.append(chunk)
-                noise = noise * 0.98 + level * 0.02 if not mouth.speaking else noise
+                noise = min(220.0, noise * 0.98 + level * 0.02) if not mouth.speaking else noise
                 self.app.set_state(
                     "speaking" if mouth.speaking else "follow" if follow else "idle"
                 )
@@ -750,16 +926,36 @@ class Ears:
         self.app.set_state("thinking")
         # beam 5 + the words Ultron hears most: as fast as greedy here, fewer mishearings
         # ("bug boundary"). For more accuracy set ULTRON_DESKTOP_STT=small (about 4x slower on CPU).
+        recent_turns = [
+            str(m.get("content") or "")
+            for m in self.app.brain.history[-4:]
+            if m.get("role") == "user"
+        ]
+        try:
+            from ultron.server import intent_recovery
+
+            init_prompt, hotwords = intent_recovery.build_stt_bias(_STT_HINTS, recent_turns)
+        except Exception:
+            init_prompt = _STT_HINTS
+            hotwords = os.environ.get("ULTRON_STT_HOTWORDS", "").strip() or ""
+
         segs, _ = stt.transcribe(
             audio,
             language=_stt_language(),
             beam_size=5,
             vad_filter=True,
-            initial_prompt=_STT_HINTS,
-            hotwords=os.environ.get("ULTRON_STT_HOTWORDS", "").strip() or None,
+            initial_prompt=init_prompt,
+            hotwords=hotwords or None,
         )
-        text = " ".join(seg.text for seg in segs).strip()
-        text = _WAKE_PREFIX.sub("", text).strip()
+        raw_text = " ".join(seg.text for seg in segs).strip()
+        if (
+            wake_word
+            and os.environ.get("ULTRON_WAKE_PREFIX_ONLY", "").strip().lower() in ("1", "true", "yes")
+            and not _WAKE_PREFIX.match(raw_text)
+        ):
+            log.info("Ignored (sentence did not start with Ultron): %s", raw_text[:200])
+            return
+        text = _WAKE_PREFIX.sub("", raw_text).strip()
         log.info("Heard: %s", text[:200])
         if not text or _HALLUCINATION.match(text):
             if wake_word:
@@ -775,11 +971,54 @@ class Ears:
             log.info("Ignored: Ultron's own voice")
             return
         if _STOP.match(text):
+            self._pending_intent = None
             self.app.mouth.stop()
             self.app.conversing = False
             return
+
+        if self._pending_intent and time.time() - self._pending_intent["ts"] < 30.0:
+            pend = self._pending_intent
+            self._pending_intent = None
+            if re.match(r"^\s*(yes|yeah|yep|ok|okay|sure|do it|proceed|go ahead|confirm)\b", text, re.I):
+                self.app.conversing = True
+                threading.Thread(
+                    target=self.app.brain.ask,
+                    args=(pend["text"], None, pend["raw"]),
+                    daemon=True,
+                ).start()
+                return
+            if re.match(r"^\s*(no|nope|nah|cancel|stop|never ?mind)\b", text, re.I):
+                self.app.mouth.say("Cancelled, sir.")
+                return
+
+        recovered_text = text
+        raw_for_log = ""
+        try:
+            from ultron.server import intent_recovery
+
+            rec = intent_recovery.recover_intent(text, recent_turns=recent_turns)
+            if rec.get("needs_confirmation"):
+                self._pending_intent = {
+                    "text": rec["recovered"],
+                    "raw": text,
+                    "ts": time.time(),
+                }
+                self.app.conversing = True
+                self.app.mouth.say(rec["confirmation_prompt"])
+                return
+            recovered_text = rec.get("recovered") or text
+            if rec.get("changed"):
+                raw_for_log = text
+                log.info("Intent recovered: %r -> %r", text[:120], recovered_text[:120])
+        except Exception as exc:
+            log.debug("Intent recovery skipped: %s", exc)
+
         self.app.conversing = True
-        threading.Thread(target=self.app.brain.ask, args=(text,), daemon=True).start()
+        threading.Thread(
+            target=self.app.brain.ask,
+            args=(recovered_text, None, raw_for_log),
+            daemon=True,
+        ).start()
 
 
 # -- HUD window + floating widget ------------------------------------------------------------------
@@ -943,23 +1182,88 @@ def float_hud(on: bool) -> None:
 
 
 def orb_frames(state: str, size: int):
-    """The floating orb: loops rendered from the HUD's v3 neural orb (scripts/make_widget_orb.py)."""
-    from PIL import Image, ImageOps, ImageSequence
+    """Floating Ultron emblem: neural core enhanced with glowing crimson/state HUD rings."""
+    import math
+    from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps, ImageSequence
 
     look = {"follow": "hearing", "starting": "idle", "paused": "idle"}.get(state, state)
+    palette = {
+        "idle": ((255, 38, 28), (190, 18, 18)),
+        "hearing": ((255, 72, 42), (255, 130, 60)),
+        "follow": ((255, 88, 48), (255, 150, 70)),
+        "thinking": ((255, 155, 30), (255, 210, 75)),
+        "speaking": ((255, 30, 22), (255, 95, 65)),
+        "error": ((195, 40, 240), (240, 90, 255)),
+        "starting": ((125, 135, 150), (85, 95, 110)),
+        "paused": ((110, 115, 125), (75, 80, 90)),
+    }
+    primary, accent = palette.get(state, palette["idle"])
+    active = state in ("hearing", "follow", "thinking", "speaking")
+    ss = size * 2  # 2x supersampling for crisp anti-aliased HUD rings
+
     frames = []
     with Image.open(Path(__file__).with_name("widget_orb") / f"{look}.webp") as im:
-        for f in ImageSequence.Iterator(im):
-            f = f.convert("RGBA").resize((size, size), Image.LANCZOS)
-            if state in (
-                "starting",
-                "paused",
-            ):  # grey while starting up or with the mic off
-                f = Image.merge(
+        raw_frames = list(ImageSequence.Iterator(im))
+        n = max(1, len(raw_frames))
+        for idx, f in enumerate(raw_frames):
+            core = f.convert("RGBA").resize((ss, ss), Image.LANCZOS)
+            gray = ImageOps.grayscale(core)
+            if state in ("starting", "paused"):
+                tinted = Image.merge(
                     "RGBA",
-                    (*ImageOps.grayscale(f).convert("RGB").split(), f.getchannel("A")),
+                    (*gray.convert("RGB").split(), core.getchannel("A")),
                 )
-            frames.append(f)
+            else:
+                # Boost core contrast and tint with Ultron crimson/state energy
+                boosted = ImageEnhance.Contrast(gray).enhance(1.35)
+                tinted_rgb = ImageOps.colorize(
+                    boosted, black=(12, 2, 4), mid=primary, white=(255, 225, 215)
+                )
+                tinted = Image.merge("RGBA", (*tinted_rgb.split(), core.getchannel("A")))
+
+            # Soft radial outer glow behind the core
+            halo = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
+            hd = ImageDraw.Draw(halo)
+            pad_h = round(ss * 0.14)
+            hd.ellipse(
+                (pad_h, pad_h, ss - pad_h, ss - pad_h),
+                fill=(*primary, 95 if active else 62),
+            )
+            halo = halo.filter(ImageFilter.GaussianBlur(radius=max(4, round(ss * 0.08))))
+
+            # Precision rotating HUD rings & angular Ultron crest ticks
+            hud = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
+            d = ImageDraw.Draw(hud)
+            cx = cy = ss / 2.0
+            rot = (idx / n) * 360.0 * (2.0 if active else 1.0)
+
+            # Outer segmented arc ring
+            r_out = ss * 0.44
+            box_out = (cx - r_out, cy - r_out, cx + r_out, cy + r_out)
+            w_out = max(2, round(ss * 0.018))
+            for k in range(3):
+                a0 = rot + k * 120
+                d.arc(box_out, start=a0, end=a0 + 76, fill=(*primary, 215 if active else 165), width=w_out)
+
+            # Counter-rotating inner tactical ring
+            r_in = ss * 0.36
+            box_in = (cx - r_in, cy - r_in, cx + r_in, cy + r_in)
+            w_in = max(2, round(ss * 0.013))
+            for k in range(4):
+                a0 = -rot * 1.5 + k * 90 + 14
+                d.arc(box_in, start=a0, end=a0 + 48, fill=(*accent, 210 if active else 140), width=w_in)
+
+            # 4 diagonal Ultron visor/crest tick marks
+            r_t0, r_t1 = ss * 0.39, ss * 0.48
+            for deg in (45, 135, 225, 315):
+                rad = math.radians(deg)
+                x0, y0 = cx + r_t0 * math.cos(rad), cy + r_t0 * math.sin(rad)
+                x1, y1 = cx + r_t1 * math.cos(rad), cy + r_t1 * math.sin(rad)
+                d.line((x0, y0, x1, y1), fill=(*accent, 225 if active else 155), width=w_in)
+
+            composed = Image.alpha_composite(halo, tinted)
+            composed = Image.alpha_composite(composed, hud)
+            frames.append(composed.resize((size, size), Image.LANCZOS))
     return frames
 
 
@@ -1017,14 +1321,20 @@ class Widget:
         )
         self.canvas.pack()
         self.img = self.canvas.create_image(0, 0, anchor="nw")
-        # "ULTRON" under the orb — shadow first for legibility on any wallpaper.
+        # "U L T R O N" tactical badge under the orb with glowing state accent bar.
         font = widget_label_font(self.SIZE)
-        ty = self.SIZE + self.LABEL_H // 2
+        ty = self.SIZE + self.LABEL_H // 2 - 2
         self.canvas.create_text(
-            self.SIZE // 2 + 1, ty + 1, text="ULTRON", fill="#1a0202", font=font
+            self.SIZE // 2 + 1, ty + 1, text="U L T R O N", fill="#140202", font=font
         )
-        self.canvas.create_text(
-            self.SIZE // 2, ty, text="ULTRON", fill="#ff3b2e", font=font
+        self.label_text = self.canvas.create_text(
+            self.SIZE // 2, ty, text="U L T R O N", fill="#ff3b2e", font=font
+        )
+        bar_w = round(self.SIZE * 0.56)
+        bx0 = (self.SIZE - bar_w) // 2
+        by = self.SIZE + self.LABEL_H - 4
+        self.label_bar = self.canvas.create_line(
+            bx0, by, bx0 + bar_w, by, fill="#ff2a1f", width=2
         )
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         x, y = app.s.get("widget_pos") or (sw - self.SIZE - 24, sh - self.SIZE - 90)
@@ -1162,6 +1472,18 @@ class Widget:
                     self.tick if state in self.ACTIVE else self.tick // 2
                 )  # calm states turn slowly
                 self.canvas.itemconfigure(self.img, image=frames[i % len(frames)])
+            accent = {
+                "idle": "#ff3b2e",
+                "hearing": "#ff6a33",
+                "follow": "#ff8833",
+                "thinking": "#ffaa2b",
+                "speaking": "#ff241a",
+                "error": "#cc33ff",
+                "paused": "#7a8290",
+                "starting": "#8892a0",
+            }.get(state, "#ff3b2e")
+            self.canvas.itemconfigure(self.label_text, fill=accent)
+            self.canvas.itemconfigure(self.label_bar, fill=accent)
         self.root.after(70, self._frame)
 
     def run(self):
@@ -1200,6 +1522,7 @@ class UltronApp:
         self.brain = Brain(self.mouth)
         self.ears = Ears(self)
         self.hud_listening = False
+        self.vision_on = True  # Always-on live screen awareness from launch
         self.pilot = ""  # Pilot mode's status while it is on ("" = off)
         self.pilot_info = {"step": 0, "since": 0.0, "took": 0.0}
         self.conversing = False
@@ -1225,15 +1548,25 @@ class UltronApp:
         self.icon.title = self.TIPS[state]
 
     def _events(self) -> None:
-        """Speak reminders / morning brief and pause while the HUD listens."""
+        """Speak reminders / morning brief, pause while HUD listens, and quit if HUD closes."""
         vision = False
-        while True:
+        hud_seen = False
+        while not getattr(self, "done", False):
             try:
+                if _hud_window():
+                    hud_seen = True
+                elif hud_seen:
+                    time.sleep(0.8)
+                    if not _hud_window() and not getattr(self, "done", False):
+                        log.info("Ultron HUD window closed; shutting down all services")
+                        self.quit(self.icon, None)
+                        return
                 d = httpx.get(
                     f"{API}/v1/ultron/events", params={"client": "desktop"}, timeout=5
                 ).json()
                 self.hud_listening = bool(d.get("hud_listening"))
                 vision = bool(d.get("vision_on"))
+                self.vision_on = vision
                 float_hud(vision and bool(d.get("vision_mini")))
                 self.pilot = (
                     (d.get("pilot_status") or "ready") if d.get("pilot_on") else ""
@@ -1308,6 +1641,13 @@ class UltronApp:
         return pystray.Menu(
             Item("Open Ultron", lambda *_: open_hud(), default=True),
             Item(
+                "Wake word ('Ultron')",
+                lambda *_: __import__("ultron.wake_word", fromlist=["set_enabled"]).set_enabled(
+                    not __import__("ultron.wake_word", fromlist=["is_enabled"]).is_enabled()
+                ),
+                checked=lambda _i: __import__("ultron.wake_word", fromlist=["is_enabled"]).is_enabled(),
+            ),
+            Item(
                 "Floating widget",
                 lambda *_: self.toggle_widget(),
                 checked=lambda _i: self.s.get("widget", True),
@@ -1348,10 +1688,19 @@ class UltronApp:
         save_settings(self.s)
 
     def quit(self, icon, _item) -> None:
+        self.done = True
+        try:
+            (HOME_DIR / "clean_exit.flag").write_text("1", encoding="utf-8")
+        except OSError:
+            pass
         self.mouth.stop()
         stop_services()
-        self.done = True
-        icon.stop()
+        if icon is not None:
+            try:
+                icon.stop()
+            except Exception:
+                pass
+        os._exit(0)
 
     def _boot(self) -> None:
         self.set_state("starting")
@@ -1360,7 +1709,397 @@ class UltronApp:
         self.set_state("idle")
         threading.Thread(target=self._events, daemon=True, name="ultron-events").start()
         threading.Thread(target=self.ears.run, daemon=True, name="ultron-ears").start()
-        self.mouth.say("Ultron online.")
+        threading.Thread(
+            target=self._resource_guard, daemon=True, name="ultron-ram-guard"
+        ).start()
+        threading.Thread(
+            target=self._vision_watcher, daemon=True, name="ultron-vision-watch"
+        ).start()
+        threading.Thread(
+            target=self._telegram_listener, daemon=True, name="ultron-tg-listen"
+        ).start()
+        threading.Thread(
+            target=self._hotkey_listener, daemon=True, name="ultron-panic-hotkey"
+        ).start()
+        try:
+            from ultron.server import briefings, clipboard_watcher
+
+            clipboard_watcher.start_watcher(self)
+            briefings.start_scheduler(self)
+            threading.Thread(
+                target=self._supervise_call_server, daemon=True, name="ultron-call-srv"
+            ).start()
+        except Exception:
+            log.warning("Failed to start background services/call server", exc_info=True)
+        self.mouth.say("Sir, Ultron online. What are we doing today?")
+        if os.environ.get("ULTRON_STARTUP_BRIEF", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+        ):
+            threading.Thread(
+                target=self._startup_brief, daemon=True, name="ultron-brief"
+            ).start()
+
+    def _supervise_call_server(self) -> None:
+        """Keep the local live call server (127.0.0.1:8765) alive without dying silently."""
+        from ultron.server import ultron_call_server
+
+        retries = 0
+        while not getattr(self, "done", False):
+            if _port_open(8765):
+                time.sleep(5)
+                continue
+            try:
+                log.info("Starting Ultron live call server on 127.0.0.1:8765 (attempt %d)", retries + 1)
+                ultron_call_server.serve(host="127.0.0.1", port=8765)
+            except Exception:
+                log.exception("Ultron live call server crashed on 127.0.0.1:8765")
+            retries += 1
+            if retries > 5:
+                log.error("Ultron live call server exceeded max restart attempts; stopping supervisor")
+                return
+            time.sleep(min(30, 2 * retries))
+
+    def _startup_brief(self) -> None:
+        try:
+            r = httpx.post(
+                f"{API}/v1/ultron/reply",
+                json={"message": "Give me a brief startup update: my reminders, emails if connected, and PC status in two short sentences.", "conv": "startup"},
+                timeout=30,
+            )
+            if r.is_success:
+                text = (r.json().get("reply") or "").strip()
+                if text:
+                    self.mouth.say(text)
+        except Exception:
+            pass
+
+    def _pick_ram_hog(self) -> tuple[list[Any], str] | tuple[None, str]:
+        """Find the largest safe-to-close background RAM hog (never games, Windows, or Ultron)."""
+        import psutil
+        from ultron.server.pc_control import _PROTECTED
+
+        fg_pid = 0
+        try:
+            fg = ctypes.windll.user32.GetForegroundWindow()
+            if fg:
+                pid_val = ctypes.c_ulong()
+                ctypes.windll.user32.GetWindowThreadProcessId(fg, ctypes.byref(pid_val))
+                fg_pid = pid_val.value
+        except Exception:
+            pass
+
+        keep = set(_PROTECTED) | {
+            "antigravity",
+            "language_server_windows_x64",
+            "msedgewebview2",
+            "msedge",
+            "steam",
+            "steamwebhelper",
+            "robloxplayerbeta",
+            "epicgameslauncher",
+            "riotclientservices",
+            "valorant",
+            "cs2",
+            "dota2",
+            "searchhost",
+            "startmenuexperiencehost",
+            "textinputhost",
+            "shellexperiencehost",
+        }
+        groups: dict[str, list[Any]] = {}
+        totals: dict[str, float] = {}
+        for p in psutil.process_iter(["pid", "name", "memory_info"]):
+            try:
+                if p.info["pid"] == fg_pid:
+                    continue
+                name = (p.info["name"] or "").lower().removesuffix(".exe")
+                if not name or name in keep:
+                    continue
+                mb = p.info["memory_info"].rss / 2**20
+                groups.setdefault(name, []).append(p)
+                totals[name] = totals.get(name, 0.0) + mb
+            except (psutil.Error, TypeError, AttributeError):
+                pass
+        if not totals:
+            return None, ""
+        best = max(totals, key=lambda n: totals[n])
+        if totals[best] < 250:
+            return None, ""
+        return groups[best], f"{best} ({round(totals[best])} MB)"
+
+    def _smart_checkin(self, vm: Any) -> str:
+        """Build a short, context-aware Ultron check-in referencing live app, RAM, or routine."""
+        import random
+
+        candidates: list[str] = []
+        pct = round(vm.percent)
+        free_gb = round(vm.available / (1024**3), 1)
+        if pct >= 75:
+            candidates.append(
+                f"Sir, RAM is climbing to {pct} percent with {free_gb} gigs free. Say free RAM if you want me to clear headroom."
+            )
+        try:
+            from ultron.server import app_tracker
+
+            fg = app_tracker._current or app_tracker._foreground_app()
+            if fg:
+                candidates.append(
+                    f"Still on {fg}, sir? {free_gb} gigs of RAM free and running smoother than Jarvis ever could."
+                )
+            rt = app_tracker.routine_summary()
+            next_apps = rt.get("next_apps") or []
+            if next_apps:
+                top_next = next_apps[0]["app"]
+                candidates.append(
+                    f"Quick heads up, sir—you usually switch to {top_next} around this hour. Want me to open it?"
+                )
+        except Exception:
+            pass
+        try:
+            from ultron.server import assistant_tools
+
+            rem = assistant_tools.run("list_reminders", {}, "")
+            items = rem.get("reminders") if isinstance(rem, dict) else None
+            if items:
+                txt = str(items[0].get("text") or "").strip()[:50]
+                if txt:
+                    candidates.append(
+                        f"Friendly reminder, sir: {txt}. Say the word when you want it handled."
+                    )
+        except Exception:
+            pass
+        if not candidates:
+            candidates.append(
+                f"Systems nominal, sir—{free_gb} gigs of RAM free and standing by."
+            )
+        return random.choice(candidates)
+
+    def _trigger_panic(self) -> None:
+        """Stop TTS, clear pending confirmations, unload Ollama, and notify user."""
+        self.mouth.stop()
+        try:
+            httpx.post(f"{API}/v1/ultron/panic", timeout=4)
+        except Exception:
+            pass
+        self.set_state("idle")
+        if self.icon is not None:
+            try:
+                self.icon.notify("Emergency reset complete — RAM cleared.", "Ultron")
+            except Exception:
+                pass
+
+    def _hotkey_listener(self) -> None:
+        """Register global Ctrl+Shift+U emergency reset hotkey via Win32 RegisterHotKey."""
+        if os.name != "nt":
+            return
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        MOD_CONTROL, MOD_SHIFT, VK_U, HOTKEY_ID = 0x0002, 0x0004, 0x55, 1
+        if not user32.RegisterHotKey(None, HOTKEY_ID, MOD_CONTROL | MOD_SHIFT, VK_U):
+            log.warning("Could not register Ctrl+Shift+U panic hotkey")
+            return
+        msg = wintypes.MSG()
+        try:
+            while not getattr(self, "done", False):
+                while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                    if msg.message == 0x0312 and msg.wParam == HOTKEY_ID:  # WM_HOTKEY
+                        self._trigger_panic()
+                time.sleep(0.1)
+        finally:
+            user32.UnregisterHotKey(None, HOTKEY_ID)
+
+    def _telegram_listener(self) -> None:
+        """Two-way Telegram command listener so commands sent on Telegram execute on PC."""
+        from ultron.server import assistant_tools
+        from ultron.server.cloud_router import _load_keys
+
+        keys = _load_keys()
+        token = (os.environ.get("TELEGRAM_BOT_TOKEN") or keys.get("TELEGRAM_BOT_TOKEN", "")).strip()
+        allowed = {
+            c.strip()
+            for c in (os.environ.get("TELEGRAM_CHAT_ID") or keys.get("TELEGRAM_CHAT_ID", "")).split(",")
+            if c.strip()
+        }
+        if not token or not allowed:
+            return
+        offset = 0
+        try:
+            r0 = httpx.get(
+                f"https://api.telegram.org/bot{token}/getUpdates",
+                params={"timeout": 0, "limit": 5},
+                timeout=5,
+            )
+            if r0.is_success:
+                res = r0.json().get("result") or []
+                if res:
+                    offset = int(res[-1]["update_id"]) + 1
+        except Exception:
+            pass
+        while not getattr(self, "done", False):
+            try:
+                r = httpx.get(
+                    f"https://api.telegram.org/bot{token}/getUpdates",
+                    params={"offset": offset, "timeout": 15, "allowed_updates": ["message"]},
+                    timeout=20,
+                )
+                if not r.is_success:
+                    time.sleep(5)
+                    continue
+                for upd in r.json().get("result") or []:
+                    offset = max(offset, int(upd["update_id"]) + 1)
+                    msg = upd.get("message") or {}
+                    chat_id = str((msg.get("chat") or {}).get("id") or "")
+                    user_id = str((msg.get("from") or {}).get("id") or "") or None
+                    txt = str(msg.get("text") or "").strip()
+                    vn = msg.get("voice") or msg.get("audio")
+                    from ultron.server import telegram_orders, telegram_voice
+
+                    if not telegram_orders.is_allowed_telegram(chat_id, user_id):
+                        continue
+                    if vn and vn.get("file_id"):
+                        res = telegram_voice.handle_incoming_voice(chat_id, user_id, vn["file_id"])
+                        rep = (res.get("reply") or "").strip()
+                        if rep:
+                            telegram_voice.send_voice_reply(chat_id, rep)
+                        continue
+                    if not txt:
+                        continue
+                    if txt.lower().startswith(("/order", "/status", "/cancel", "/snooze", "/kill", "/call", "/hangup", "/endcall", "yes ", "no ")):
+                        res = telegram_orders.handle_message(chat_id, user_id, txt)
+                        rep = (res.get("reply") or "").strip()
+                        if rep:
+                            assistant_tools._telegram(rep)
+                        continue
+                    resp = httpx.post(
+                        f"{API}/v1/ultron/reply",
+                        json={
+                            "conversation_id": f"telegram:{chat_id}",
+                            "messages": [{"role": "user", "content": txt}],
+                            "spoken": False,
+                        },
+                        timeout=60,
+                    )
+                    if resp.is_success:
+                        rep = (resp.json().get("text") or resp.json().get("reply") or "").strip()
+                        if rep:
+                            assistant_tools._telegram(rep)
+            except Exception:
+                time.sleep(5)
+
+    def _vision_watcher(self) -> None:
+        """Throttled 4s live screen watcher when Vision Mode is ON (hash-diffed, zero base64 bloat)."""
+        import gc
+
+        last_hash = ""
+        game_names = ("valorant", "cs2", "robloxplayerbeta", "eldenring", "cyberpunk", "gta")
+        while not getattr(self, "done", False):
+            time.sleep(4)
+            if not getattr(self, "vision_on", False):
+                last_hash = ""
+                continue
+            img = None
+            thumb = None
+            try:
+                from PIL import ImageGrab
+                from ultron.server import app_tracker, assistant_tools
+
+                fg = (app_tracker._current or "").lower()
+                if any(g in fg for g in game_names):
+                    continue
+                img = ImageGrab.grab()
+                thumb = img.convert("L").resize((8, 8))
+                pixels = list(thumb.getdata())
+                avg = sum(pixels) / 64.0
+                ahash = "".join("1" if p > avg else "0" for p in pixels)
+                if ahash == last_hash:
+                    continue
+                last_hash = ahash
+                summary = assistant_tools._read_screen_uia("live watcher")[:200]
+                if summary:
+                    httpx.post(
+                        f"{API}/v1/ultron/live_screen",
+                        json={"summary": summary},
+                        timeout=3,
+                    )
+            except Exception:
+                pass
+            finally:
+                del img, thumb
+                gc.collect()
+
+    def _resource_guard(self) -> None:
+        """Soft trim at 8.5 GB Ultron/Ollama or 75% RAM; emergency unload at 9.5 GB or >=80% RAM + Telegram alert."""
+        import gc
+        import psutil
+        from ultron.server import assistant_tools
+
+        last_soft = 0.0
+        last_warn = 0.0
+        last_kill = 0.0
+        last_chat = time.time()
+        local_url = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+        while not getattr(self, "done", False):
+            time.sleep(25)
+            try:
+                vm = psutil.virtual_memory()
+                ultron_gb = 0.0
+                for p in psutil.process_iter(["name", "memory_info"]):
+                    try:
+                        pn = (p.info.get("name") or "").lower()
+                        if "ollama" in pn or "ultron" in pn:
+                            ultron_gb += p.info["memory_info"].rss / (1024**3)
+                    except (psutil.Error, AttributeError):
+                        pass
+
+                if (ultron_gb >= 8.5 or 75 <= vm.percent < 80) and time.time() - last_soft > 240:
+                    last_soft = time.time()
+                    gc.collect()
+                    if self.s.get("listening", True) and not self.mouth.speaking:
+                        self.mouth.say(
+                            f"Heads up, sir: RAM is at {round(vm.percent)} percent. Say free RAM if you want headroom."
+                        )
+                        last_chat = time.time()
+
+                if (ultron_gb >= 9.5 or vm.percent >= 80) and time.time() - last_warn > 150:
+                    last_warn = time.time()
+                    gc.collect()
+                    msg = f"Sir, RAM hit {round(vm.percent)}% ({ultron_gb:.1f} GB Ultron). Garbage collected buffers."
+                    self.mouth.say(msg)
+                    assistant_tools._telegram(f"⚠️ {msg}")
+                    last_chat = time.time()
+
+                vm = psutil.virtual_memory()
+                auto_kill = os.environ.get("ULTRON_AUTO_KILL_RAM", "1").strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+                if auto_kill and vm.percent >= 85 and time.time() - last_kill > 120:
+                    procs, label = self._pick_ram_hog()
+                    if procs:
+                        last_kill = time.time()
+                        for p in procs:
+                            try:
+                                p.terminate()
+                            except psutil.Error:
+                                pass
+                        self.mouth.say(
+                            f"I have terminated {label} to free up some RAM usage."
+                        )
+                        last_chat = time.time()
+                elif (
+                    self.s.get("listening", True)
+                    and not self.mouth.speaking
+                    and time.time() - self.mouth.last_spoke > 1200
+                    and time.time() - last_chat > 1200
+                ):
+                    last_chat = time.time()
+                    self.mouth.say(self._smart_checkin(vm))
+            except Exception:
+                pass
 
     def run(self) -> None:
         import pystray
@@ -1383,12 +2122,21 @@ def watchdog() -> None:
     can't be caught in Python. Quit from the tray exits with 0 and ends this too.
     """
     args = [a for a in sys.argv[1:] if a != "--child"]
+    clean_flag = HOME_DIR / "clean_exit.flag"
     crashes: list[float] = []
     while True:
+        try:
+            clean_flag.unlink(missing_ok=True)
+        except OSError:
+            pass
         rc = subprocess.call(
             [sys.executable, "-m", "ultron.ultron_desktop", "--child", *args]
         )
-        if rc == 0:
+        if rc == 0 or clean_flag.exists():
+            try:
+                clean_flag.unlink(missing_ok=True)
+            except OSError:
+                pass
             return
         now = time.time()
         crashes = [t for t in crashes if now - t < 300] + [now]
